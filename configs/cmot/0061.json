@@ -1,0 +1,33 @@
+{
+  "sequence": "0061",
+  "image_size": [1820, 870],
+  "ground_points": [
+    [100, 250],
+    [100, 780],
+    [1150, 780],
+    [1150, 250]
+  ],
+  "world_points": [
+    [0.0, 0.0],
+    [0.0, 35.0],
+    [45.0, 35.0],
+    [45.0, 0.0]
+  ],
+  "scale": 1.0,
+  "road_polygons": [],
+  "walkable_polygons": [
+    [
+      [0, 0],
+      [1820, 0],
+      [1820, 870],
+      [0, 870]
+    ]
+  ],
+  "robot_route": [
+    [150, 720],
+    [550, 520],
+    [1050, 300]
+  ],
+  "road_width": 12.0,
+  "notes": "Open yard/gate. Four ground points on the paved area; the world rectangle 45 m x 35 m is provisional and scaled from the PC-truck. The full yard is walkable."
+}

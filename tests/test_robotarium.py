@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -92,3 +97,53 @@ def test_robotarium_trial_smoke():
     # The Robotarium's own pose validation must never fire (all robots stay put
     # inside the arena when the barrier certificate is enabled for everyone).
     assert result.validation.get("robots_outside_boundaries", 0) == 0
+
+
+@pytest.mark.slow
+def test_robotarium_submission_initializes():
+    """The hardware verifier always runs the initialization phase."""
+    from construction_nav.planner import FixedRadiusPlanner
+    from construction_nav.robotarium import run_robotarium_trial
+    from construction_nav.robotarium.submission import NUM_AGENTS, SEED
+
+    scene = robotarium_scene(seed=SEED, num_agents=NUM_AGENTS)
+    result = run_robotarium_trial(
+        scene,
+        planner=FixedRadiusPlanner(use_oracle=False),
+        max_steps=2,
+        barrier_mode="all",
+        skip_initialization=False,
+        report_errors=True,
+    )
+    assert result.steps > 1
+    assert result.validation.get("robots_outside_boundaries", 0) == 0
+
+
+@pytest.mark.slow
+def test_generated_submission_runs_from_clean_directory(tmp_path):
+    """The uploaded single file must not import the repository package."""
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "build_robotarium_submission",
+        root / "scripts" / "build_robotarium_submission.py",
+    )
+    builder = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(builder)
+
+    artifact = builder.build(tmp_path)
+    subprocess.run(
+        [sys.executable, str(artifact)],
+        cwd=tmp_path,
+        check=True,
+        timeout=300,
+    )
+
+    summary = np.load(tmp_path / "robotarium_result.npy")
+    assert summary.shape == (1,)
+    assert bool(summary[0]["reached_goal"]) is True
+    assert summary[0]["robots_too_close"] == 0
+    assert summary[0]["robots_outside_boundaries"] == 0
+    assert summary[0]["exceeded_actuator_limits"] == 0
+    assert (tmp_path / "robotarium_poses.npy").is_file()
+    assert (tmp_path / "site_trajectories.npy").is_file()

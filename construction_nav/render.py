@@ -35,6 +35,8 @@ STYLE = {
     "hazard_face": "#e74c3c",
     "junction_color": "#37474f",
     "highway": {"face": "#dfe6ea", "edge": "#90a4ae"},
+    "road": {"face": "#c7c2b8", "edge": "#8a8378"},
+    "walkable": {"face": "#e6e1d6", "edge": "#b9b1a3"},
     "robot_color": "#27ae60",
     "goal_color": "#f1c40f",
 }
@@ -69,6 +71,23 @@ def _corridor_quad(p_u: np.ndarray, p_v: np.ndarray, width: float) -> np.ndarray
     normal = np.array([-direction[1], direction[0]]) / max(length, 1e-9)
     half = normal * (width / 2.0)
     return np.array([p_u + half, p_v + half, p_v - half, p_u - half])
+
+
+def draw_road_area(ax, road, scene: Scene) -> None:
+    """Fill a real-world road/walkable polygon (CMOT replay scenes)."""
+    style = STYLE["road"] if road.kind == "road" else STYLE["walkable"]
+    ax.add_patch(
+        Polygon(
+            road.polygon,
+            closed=True,
+            facecolor=style["face"],
+            edgecolor=style["edge"],
+            linewidth=0.8,
+            alpha=1.0,
+            zorder=1.2,
+            label=road.label or None,
+        )
+    )
 
 
 def draw_highway(ax, highway: Highway, scene: Scene) -> None:
@@ -180,8 +199,12 @@ def draw_agent(ax, agent: Agent, scale: float = 1.0) -> None:
         marker.set_zorder(7)
         ax.add_patch(marker)
     else:
-        length = 2.6 * STYLE["vehicle"]["size"] / 1.6 * scale
-        width = 1.3 * STYLE["vehicle"]["size"] / 1.6 * scale
+        if agent.footprint is not None:
+            # Real-world replay: the footprint is already in scene metres.
+            length, width = agent.footprint
+        else:
+            length = 2.6 * STYLE["vehicle"]["size"] / 1.6 * scale
+            width = 1.3 * STYLE["vehicle"]["size"] / 1.6 * scale
         rect = Rectangle(
             (-length / 2.0, -width / 2.0), length, width,
             facecolor=color, edgecolor="black", linewidth=0.5,
@@ -318,6 +341,8 @@ def render_arena_backdrop(
     ax.axis("off")
 
     draw_hazard_field(ax, arena)
+    for area in scene.road_areas:
+        draw_road_area(ax, area, scene)
     for highway in scene.highways:
         draw_highway(ax, highway, scene)
     if C.SHOW_JUNCTIONS:
@@ -345,6 +370,8 @@ def render_scene(
     arena = scene.arena_size
 
     draw_hazard_field(ax, arena)
+    for area in scene.road_areas:
+        draw_road_area(ax, area, scene)
     for highway in scene.highways:
         draw_highway(ax, highway, scene)
     if C.SHOW_JUNCTIONS:

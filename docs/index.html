@@ -506,6 +506,60 @@
       </div>
     </section>
 
+    <!-- Real-world CMOT replays -->
+    <section class="section" id="cmot">
+      <div class="container is-max-desktop">
+        <h2 class="title is-3">Real-world CMOT replays</h2>
+        <div class="content">
+          <p>To test the environment against real motion, we converted three clips from the public <a href="https://github.com/XZ-YAN/CMOT-Dataset" target="_blank" rel="noopener">Construction Multi-Object Tracking (CMOT) dataset</a> into metric bird's-eye-view replays. The left panel is the original elevated camera video; the right panel is the reconstructed BEV scene, with the annotated workers and equipment and a human-sized robot running the fixed-radius baseline.</p>
+          <p>Calibration rectangles and vehicle ground quads were annotated on one reference frame per clip. The reconstruction preserves the traced road and walkable polygons, class-sized vehicle footprints, and the smoothed recorded tracks. Recorded agents are open-loop — they do not react to the robot — so these trials measure avoidance against real-world motion rather than reciprocal social behavior. The source video freezes at the end of the recording while the robot finishes its route.</p>
+        </div>
+
+        <div class="cmot-list">
+          <article class="cmot-item">
+            <video controls muted loop playsinline preload="metadata"
+                   poster="static/images/cmot_0001_poster.jpg"
+                   aria-label="Original video and BEV replay for CMOT sequence 0001">
+              <source src="static/videos/cmot_0001_compare.mp4" type="video/mp4">
+              Your browser does not support the video tag.
+            </video>
+            <div class="cmot-caption">
+              <h3 class="title is-5">0001 — materials yard</h3>
+              <p>Two mixers on a diagonal yard road. Goal reached in 57.4 s with zero hard collisions.</p>
+            </div>
+          </article>
+
+          <article class="cmot-item">
+            <video controls muted loop playsinline preload="metadata"
+                   poster="static/images/cmot_0059_poster.jpg"
+                   aria-label="Original video and BEV replay for CMOT sequence 0059">
+              <source src="static/videos/cmot_0059_compare.mp4" type="video/mp4">
+              Your browser does not support the video tag.
+            </video>
+            <div class="cmot-caption">
+              <h3 class="title is-5">0059 — night road</h3>
+              <p>Two mixers on a lit entrance road. Full-length route; goal reached in 68.8 s with zero hard collisions.</p>
+            </div>
+          </article>
+
+          <article class="cmot-item">
+            <video controls muted loop playsinline preload="metadata"
+                   poster="static/images/cmot_0061_poster.jpg"
+                   aria-label="Original video and BEV replay for CMOT sequence 0061">
+              <source src="static/videos/cmot_0061_compare.mp4" type="video/mp4">
+              Your browser does not support the video tag.
+            </video>
+            <div class="cmot-caption">
+              <h3 class="title is-5">0061 — yard and gate</h3>
+              <p>Nineteen workers and a long PC-truck. Single top-right goal reached in 31.2 s; zero hard collisions.</p>
+            </div>
+          </article>
+        </div>
+
+        <p class="cmot-note">CMOT data: Yan et al., <em>Computer Vision-Based Intelligent Monitoring of Disruptions due to Construction Machinery Arrival Delay</em>, 2025, CC BY-NC 4.0. Annotation and calibration workflow: <a href="https://github.com/noahleegithub/construction-site-social-nav/blob/main/docs/cmot_annotation.md" target="_blank" rel="noopener">annotation guide</a>.</p>
+      </div>
+    </section>
+
     <!-- Reproducing it -->
     <section class="section">
       <div class="container is-max-desktop content">

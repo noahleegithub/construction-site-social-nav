@@ -33,3 +33,6 @@ data/processed/
 
 # Local scratch renders
 figures/midterm/
+
+# Generated CMOT annotation pages (embed the source frames)
+annotations/

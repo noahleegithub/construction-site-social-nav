@@ -42,8 +42,9 @@ def run_robotarium_trial(
     sim_in_real_time: bool = False,
     barrier_mode: str = "all",
     skip_initialization: bool | None = None,
+    report_errors: bool = False,
 ) -> RobotariumResult:
-    """Run one construction-site trial on the Robotarium simulator.
+    """Run one construction-site trial on the Robotarium.
 
     ``planner`` is a callable ``(env) -> (v, omega)`` in construction units; the
     default is the environment's built-in goal-seeking controller.
@@ -52,6 +53,11 @@ def run_robotarium_trial(
     filter: ``"all"`` (default) filters every robot -- correct because on the
     physical testbed the agents are GRITSbots too -- ``"robot"`` filters only the
     navigator, and ``"none"`` disables it.
+
+    ``report_errors`` calls the platform's end-of-script report (``debug()``, or
+    the older ``call_at_scripts_end()``) before returning. Hardware submissions
+    should set it to ``True``; local demos leave it off to keep their output
+    unchanged.
     """
     import rps.robotarium as robotarium
     from rps.utilities.barrier_certificates import create_uni_barrier_certificate
@@ -144,6 +150,14 @@ def run_robotarium_trial(
             reached = True
             break
 
+    # Stop every robot before handing control back to the platform. On hardware
+    # this prevents the last commanded velocity from continuing after the script
+    # exits (the local simulator simply records the zero command).
+    rps.set_velocities(np.arange(n_robots), np.zeros((2, n_robots)))
+
+    if report_errors:
+        _report_errors(rps)
+
     validation = _validation(rps)
 
     return RobotariumResult(
@@ -167,6 +181,22 @@ def _sync(
     thetas = poses[2, :]
     env.sync_robot_state(site[0], float(thetas[0]), speed=robot_speed)
     env.sync_agent_states(site[1:], thetas[1:])
+
+
+def _report_errors(rps) -> None:
+    """Ask the Robotarium to print its end-of-script validation report.
+
+    The current simulator exposes ``debug()``; older releases used
+    ``call_at_scripts_end()``. Support both so a submission works on either
+    version of the platform.
+    """
+    debug = getattr(rps, "debug", None)
+    if callable(debug):
+        debug()
+        return
+    legacy = getattr(rps, "call_at_scripts_end", None)
+    if callable(legacy):
+        legacy()
 
 
 def _validation(rps) -> dict:

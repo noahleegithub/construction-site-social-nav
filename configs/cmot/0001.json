@@ -1,0 +1,33 @@
+{
+  "sequence": "0001",
+  "image_size": [1710, 810],
+  "ground_points": [
+    [480, 780],
+    [950, 780],
+    [1250, 80],
+    [980, 80]
+  ],
+  "world_points": [
+    [0.0, 0.0],
+    [10.0, 0.0],
+    [10.0, 40.0],
+    [0.0, 40.0]
+  ],
+  "scale": 1.0,
+  "road_polygons": [
+    [
+      [480, 810],
+      [950, 810],
+      [1280, 0],
+      [960, 0]
+    ]
+  ],
+  "walkable_polygons": [],
+  "robot_route": [
+    [715, 780],
+    [950, 430],
+    [1115, 80]
+  ],
+  "road_width": 10.0,
+  "notes": "Diagonal materials-yard road. Four ground points on the road edges; world rectangle 10 m x 40 m is provisional and scaled from the mixers."
+}

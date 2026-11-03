@@ -819,3 +819,46 @@ a:focus {
 
 
 
+
+/* CMOT source-video + BEV comparison clips */
+.cmot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+  margin-top: 1.5rem;
+}
+
+.cmot-item {
+  overflow: hidden;
+  background: var(--background-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius-lg);
+  box-shadow: var(--shadow-md);
+}
+
+.cmot-item video {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #16181d;
+}
+
+.cmot-caption {
+  padding: 1rem 1.25rem 1.25rem;
+}
+
+.cmot-caption .title {
+  margin-bottom: 0.35rem;
+}
+
+.cmot-caption p {
+  font-size: 0.95rem;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.cmot-note {
+  margin-top: 1.25rem;
+  font-size: 0.85rem;
+  color: #6b7280;
+}

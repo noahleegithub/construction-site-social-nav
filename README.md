@@ -85,6 +85,10 @@ python scripts/evaluate_planners.py --agents 7 --trials 16
 # Social-navigation demos on the Robotarium (--planner joint for the learned policy)
 python -m construction_nav robotarium --agents 5 --planner joint --seeds 24 --json figures/robotarium_demo.json
 
+# Download the CMOT validation clips and render a real-world demo
+python scripts/download_cmot.py --splits val
+python scripts/cmot_demo.py --sequence 0022
+
 # Regenerate every static figure at once
 python scripts/make_figures.py --out-dir figures --animate
 ```
@@ -450,6 +454,36 @@ the Robotarium validation for each case. Pass `--planner joint` to drive the rob
 with the joint planner instead of the fixed-radius baseline, and `--seeds N` to
 scan more candidates (the slower vehicles make a wider scan worthwhile).
 
+### Run on hardware
+
+`construction_nav.robotarium.submission` is an unattended entry point for the
+Robotarium web portal. It runs the shipped `social_navigation` case (seed 11,
+five agents) with the fixed-radius baseline, initialization enabled, the barrier
+certificate on every GRITSBot, and writes `robotarium_result.npy`,
+`robotarium_poses.npy`, and `site_trajectories.npy` to the working directory.
+
+Build the single upload file and run the exact generated code locally first:
+
+```bash
+python scripts/build_robotarium_submission.py
+python dist/robotarium_submission.py
+```
+
+The artifact is one self-contained `.py` file. The portal does not accept
+archives and rejects directory uploads, so upload only this file and select it
+as the main file. The local run must finish with `reached_goal: true` and zero
+`robots_too_close`, `robots_outside_boundaries`, and
+`exceeded_actuator_limits` in `robotarium_result.npy`.
+
+Then submit `dist/robotarium_submission.py` at
+<https://www.robotarium.gatech.edu/experiment> with an estimated duration of
+120 seconds and 6 robots. The portal verifies the submission in simulation,
+runs it in its first-come-first-served hardware queue, and returns the overhead
+video and the data files (`robotarium_result.npy`, `robotarium_poses.npy`, and
+`site_trajectories.npy`). All six entities are physical robots, so this is a
+robot-only proxy for the heterogeneous site; the learned joint planner is not
+yet a hardware target because it needs PyTorch and a checkpoint.
+
 ## Figures
 
 `figures/` is regenerated with `scripts/make_figures.py`,
@@ -476,6 +510,12 @@ scan more candidates (the slower vehicles make a wider scan worthwhile).
 - `lambda_sweep.{png,pdf}` — cost / intrusion / travel time vs `lambda_1`.
 - `failure_cases.{png,pdf}` — failure / hard cases for the joint planner.
 - `demo_*.{png,pdf,gif}` — Robotarium social-navigation cases.
+- `cmot_<id>.gif` and `cmot_<id>_tracks.png` — annotated real-world CMOT clip
+  and its image-plane tracks (`scripts/cmot_demo.py`).
+- `cmot_<id>_calibration.png` — source frame with the projected BEV grid, road
+  polygons, and vehicle rectangles.
+- `cmot_<id>_bev.gif` — metric BEV replay of the recorded workers/equipment with
+  a fixed-radius robot (`scripts/cmot_bev.py`).
 
 ### Baseline encounter demos
 
@@ -497,6 +537,102 @@ policy. Each panel carries a robot-centred magnifier: the arena is 60 m across,
 so at slide size a 0.8 m body is a few pixels and the encounter is invisible
 without it. `situations.json` records the time of the peak geometric signature,
 and that is the frame used for the still.
+
+### Real-world CMOT demo
+
+`scripts/download_cmot.py` fetches a validation subset of the public
+[CMOT dataset](https://github.com/XZ-YAN/CMOT-Dataset) (Yan et al., 2025) from
+the authors' Alibaba Cloud share. The share is anonymous; the script reads the
+video-preview HLS stream at the highest available template (FHD when offered),
+remuxes it with `ffmpeg`, and stores the MOT annotations from GitHub alongside
+it under `data/raw/cmot/` (git-ignored). A manifest records the source size,
+resolution, template, and SHA-256 for each clip.
+
+`scripts/cmot_demo.py` overlays the annotated workers, materials, and machines
+on a clip and plots their image-plane tracks:
+
+```bash
+python scripts/download_cmot.py --splits val
+python scripts/cmot_demo.py --sequence 0022 --max-seconds 8 --fps 5 --max-width 800
+```
+
+The image-plane demo is a quick real-world analogue. The metric BEV pipeline
+below converts the same annotations into the construction-site scene. CMOT
+supplies bounding boxes in the camera frame, and the 29 fps sequences are
+transcoded to 25 fps by the share, so annotations are matched by timestamp. The
+dataset is CC BY-NC 4.0 (non-commercial research only).
+
+### CMOT BEV replay
+
+`scripts/cmot_bev.py` converts a sequence with a calibration file into a metric
+BEV replay:
+
+```bash
+python scripts/cmot_bev.py --sequence 0001 --calibrate-only
+python scripts/cmot_bev.py --sequence 0001
+```
+
+`configs/cmot/<id>.json` holds four ground points, a provisional world
+rectangle, the road/walkable polygons, and the robot centerline. Because the
+sites are not surveyed, the metric scale is fitted from vehicle length priors:
+the longer image bbox side approximates the vehicle length, and the fit factor
+is reported in `replay.json`. Workers are used as a sanity check, and the
+calibration overlay should be reviewed before the full render.
+
+`--calibrate-only` writes `figures/cmot_<id>_calibration.png`, which projects
+the BEV grid, road polygons, and vehicle rectangles back onto a source frame.
+The full run writes:
+
+- `data/processed/cmot/<id>/replay.npz` — positions, headings, speeds, active
+  mask, classes, footprints, road/walkable polygons, and the robot path;
+- `data/processed/cmot/<id>/replay.json` — calibration, scale fit, and metrics;
+- `figures/cmot_<id>_bev.gif` — filled road/walkable area, class-sized vehicle
+  rectangles, workers, and a human-sized robot running the fixed-radius planner.
+
+Recorded agents are pinned to their measured poses and do not react to the
+robot, so the trial measures avoidance against real-world motion rather than
+reciprocal social behavior. Vehicle footprints are priors (mixer 9 x 2.5 m,
+PC-truck 12 x 2.5 m, and so on); the fitted scale is approximate.
+
+The replay normalizes the BEV orientation so image-right is +x and image-up is
++y, which removes accidental mirrors from the calibration point order. Vehicle
+headings are low-pass filtered over 0.8 s and frozen below 0.2 m/s, so the
+rectangles no longer snap between box-noise and route directions. `--extra-seconds`
+continues the robot after the clip with every track held at its last observed
+pose; the returned `robot_path` is longer than the recorded replay.
+
+For faithful ground geometry, annotate one reference frame per clip with the
+self-contained browser tool:
+
+```bash
+python scripts/cmot_annotate.py --sequence 0001 --time 5
+```
+
+Open `annotations/cmot_0001_annotate.html`, draw the calibration rectangle,
+road/walkable polygons, vehicle ground quads, and robot route, then place the
+downloaded JSON at `configs/cmot/0001_annotations.json`. Rerun with:
+
+```bash
+python scripts/cmot_bev.py --sequence 0001 \
+    --annotations configs/cmot/0001_annotations.json
+```
+
+The synced source-video + BEV comparison clips used on the project page are
+built with:
+
+```bash
+python scripts/make_cmot_web.py
+```
+
+It writes `docs/static/videos/cmot_<id>_compare.mp4` and poster frames. The
+source panel is frozen on its last frame while the robot finishes its route, so
+both panels have the same duration.
+
+The annotation protocol and JSON schema are in
+[`docs/cmot_annotation.md`](docs/cmot_annotation.md). Annotated ground quads
+correct the box center and are checked against the class length/width priors
+before rendering; the rectangle orientation follows the smoothed track tangent,
+so it stays aligned with the path rather than snapping to the quad.
 
 ## Tests
 

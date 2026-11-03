@@ -1,0 +1,33 @@
+{
+  "sequence": "0059",
+  "image_size": [1770, 780],
+  "ground_points": [
+    [100, 430],
+    [100, 620],
+    [1600, 640],
+    [1600, 450]
+  ],
+  "world_points": [
+    [0.0, 0.0],
+    [0.0, 8.0],
+    [55.0, 8.0],
+    [55.0, 0.0]
+  ],
+  "scale": 1.0,
+  "road_polygons": [
+    [
+      [80, 420],
+      [1620, 440],
+      [1620, 650],
+      [80, 620]
+    ]
+  ],
+  "walkable_polygons": [],
+  "robot_route": [
+    [120, 520],
+    [850, 530],
+    [1580, 540]
+  ],
+  "road_width": 8.0,
+  "notes": "Horizontal night road. Four ground points on the curbs; world rectangle 8 m x 55 m is provisional and scaled from the mixers."
+}

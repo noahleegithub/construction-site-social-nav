@@ -46,6 +46,19 @@ class Highway:
 
 
 @dataclass
+class RoadArea:
+    """A filled walkable/road polygon in scene metres.
+
+    Used by real-world replay scenes (CMOT), where the drivable area is an
+    arbitrary polygon rather than the generated graph's corridors.
+    """
+
+    polygon: np.ndarray             # (K, 2) metres, closed implicitly
+    kind: str = "road"              # "road" | "walkable"
+    label: str = ""
+
+
+@dataclass
 class Agent:
     """A heterogeneous dynamic agent with a cyclic two-station route.
 
@@ -79,6 +92,13 @@ class Agent:
     dwell_remaining: float = 0.0    # seconds left in "working"
     trip_route: list[int] = field(default_factory=list)  # node indices, current trip
     history: list[np.ndarray] = field(default_factory=list)
+
+    # --- real-world replay metadata (CMOT) ---------------------------------
+    # For a vehicle this is ``(length, width)`` in metres; ``None`` keeps the
+    # stylised generated-scene rectangle.
+    footprint: tuple[float, float] | None = None
+    source_id: int | None = None    # original MOT track id
+    class_id: int | None = None     # CMOT class id
 
     @property
     def heading_deg(self) -> float:
@@ -131,6 +151,7 @@ class Scene:
     nodes: list[Node] = field(default_factory=list)
     highways: list[Highway] = field(default_factory=list)
     agents: list[Agent] = field(default_factory=list)
+    road_areas: list[RoadArea] = field(default_factory=list)
     robot_pos: np.ndarray = field(default_factory=lambda: np.zeros(2))
     robot_heading: np.ndarray = field(default_factory=lambda: np.array([1.0, 0.0]))
     robot_route: list[int] = field(default_factory=list)
