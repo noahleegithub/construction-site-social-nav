@@ -4,7 +4,8 @@ An in-repo, CPU-sized re-implementation of the essential Trajectron++ ingredient
 a recurrent history encoder, a **discrete conditional VAE** (a categorical latent
 modelling the interaction modes), and a decoder that emits a future trajectory per
 mode. It is *joint* over the ``N = M + 1`` entities (agents + robot), like the
-diffusion model, so a single latent explains a whole scene's joint future.
+diffusion model: the transformer mixer shares context across entities, while each
+entity carries its own categorical latent ``(N, K)``.
 
 It is deliberately much smaller than the published Trajectron++ (no graph
 attention, no depthwise encoders): the point is a like-for-like multimodal
@@ -60,8 +61,14 @@ class TrajectronModel(torch.nn.Module):
             torch.nn.Linear(2 * d_model, horizon * 2),
         )
 
-    def context(self, hist: torch.Tensor, kind: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
-        return self.mixer(self.encoder(hist, kind, state))          # (B, N, d)
+    def context(
+        self,
+        hist: torch.Tensor,
+        kind: torch.Tensor,
+        state: torch.Tensor,
+        map_patch: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.mixer(self.encoder(hist, kind, state, map_patch))  # (B, N, d)
 
     def posterior_logits(self, ctx: torch.Tensor, future: torch.Tensor) -> torch.Tensor:
         b, n, h, _ = future.shape
@@ -100,6 +107,7 @@ def _batch(batch: dict, device: str) -> tuple[torch.Tensor, ...]:
         batch["kind"].to(device),
         batch["state"].to(device),
         batch["future"].to(device),
+        batch["map"].to(device) if "map" in batch else None,
     )
 
 
@@ -126,9 +134,9 @@ def train_trajectron(
         model.train()
         total, count = 0.0, 0
         for batch in loader:
-            hist, kind, state, future = _batch(batch, device)
+            hist, kind, state, future, map_patch = _batch(batch, device)
             delta = future - hist[:, :, -1:, :]
-            ctx = model.context(hist, kind, state)
+            ctx = model.context(hist, kind, state, map_patch)
             post_logits = model.posterior_logits(ctx, delta)
             prior_logits = model.prior_logits(ctx)
 
@@ -172,9 +180,9 @@ def eval_trajectron_loss(
     loader = make_loader(data, batch_size=batch_size, shuffle=False)
     total, count = 0.0, 0
     for batch in loader:
-        hist, kind, state, future = _batch(batch, device)
+        hist, kind, state, future, map_patch = _batch(batch, device)
         delta = future - hist[:, :, -1:, :]
-        ctx = model.context(hist, kind, state)
+        ctx = model.context(hist, kind, state, map_patch)
         post_logits = model.posterior_logits(ctx, delta)
         prior_logits = model.prior_logits(ctx)
         z = F.gumbel_softmax(post_logits, tau=1.0, hard=True)
@@ -199,9 +207,9 @@ class TrajectronPredictor(Predictor):
 
     def predict(self, obs: Observation) -> PredictorOutput:
         m = len(obs.agent_kind)
-        hist, kind, state = obs_tensors(obs, device=self.device)
+        hist, kind, state, map_patch = obs_tensors(obs, device=self.device)
         with torch.no_grad():
-            ctx = self.model.context(hist, kind, state)
+            ctx = self.model.context(hist, kind, state, map_patch)
             samples, probs = self.model.decode_all_modes(ctx)   # (1,N,K,H,2), (1,N,K)
 
         # Decoded futures are displacements from the last observed position.

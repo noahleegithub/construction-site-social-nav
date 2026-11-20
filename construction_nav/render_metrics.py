@@ -119,8 +119,16 @@ def plot_planner_comparison(
         ("cost J", [reports[n].mean_J for n in order]),
         ("intrusion integral", [reports[n].mean_intrusion for n in order]),
         ("travel time (s)", [reports[n].mean_travel_time for n in order]),
+        (
+            "off-road integral (m·s)",
+            [getattr(reports[n], "mean_offroad_integral", 0.0) for n in order],
+        ),
+        (
+            "off-road time (s)",
+            [getattr(reports[n], "mean_offroad_time", 0.0) for n in order],
+        ),
     ]
-    fig, axes = plt.subplots(2, 2, figsize=(12, 7.5))
+    fig, axes = plt.subplots(3, 2, figsize=(12, 10.0))
     # Axis labels are the compact forms; the full names are in the README table.
     short = [_short_label(n) for n in order]
     for ax, (title, values) in zip(axes.ravel(), panels):
@@ -157,7 +165,7 @@ def plot_lambda_sweep(
     ``{lambda_1: report}`` mapping, so the soft-term trade-off can be shown with
     and without the reactive hard-constraint filter.
     """
-    fig, axes = plt.subplots(1, 3, figsize=(13, 4.0))
+    fig, axes = plt.subplots(1, 4, figsize=(16, 4.0))
     for j, (label, sweep) in enumerate(sweeps.items()):
         lambdas = sorted(sweep)
         reports = [sweep[l] for l in lambdas]
@@ -165,9 +173,10 @@ def plot_lambda_sweep(
         for ax, (title, attr) in zip(
             axes,
             (("cost J", "mean_J"), ("intrusion integral", "mean_intrusion"),
-             ("travel time (s)", "mean_travel_time")),
+             ("travel time (s)", "mean_travel_time"),
+             ("off-road integral (m·s)", "mean_offroad_integral")),
         ):
-            ax.plot(lambdas, [getattr(r, attr) for r in reports], "o-",
+            ax.plot(lambdas, [getattr(r, attr, 0.0) for r in reports], "o-",
                     color=color, label=label)
             ax.set_xlabel(r"$\lambda_1$")
             ax.set_title(title)

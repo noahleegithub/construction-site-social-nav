@@ -24,6 +24,7 @@ from construction_nav import config as C
 from construction_nav.dynamics import unicycle_step
 from construction_nav.entities import Agent, Highway, Node, RoadArea, Robot, Scene
 from construction_nav.env import Observation, StepInfo
+from construction_nav.map import RoadMap
 
 # ---------------------------------------------------------------------------
 # CMOT taxonomy and size priors (metres)
@@ -743,7 +744,7 @@ class CmotReplay:
             lookahead=2.5,
             arrival_radius=1.5,
         )
-        return Scene(
+        scene = Scene(
             arena_size=self.arena_size,
             nodes=nodes,
             highways=highways,
@@ -758,6 +759,8 @@ class CmotReplay:
             seed=0,
             layout=layout,
         )
+        scene.road_map = RoadMap.from_scene(scene)
+        return scene
 
 
 def build_replay(
@@ -964,6 +967,8 @@ class ReplayEnv:
     travel_time: float = 0.0
     freeze_time: float = 0.0
     intrusion_integral: float = 0.0
+    offroad_integral: float = 0.0
+    offroad_time: float = 0.0
     n_collision_steps: int = 0
     n_collision_events: int = 0
     min_h_S_run: float = math.inf
@@ -993,6 +998,8 @@ class ReplayEnv:
         self.travel_time = 0.0
         self.freeze_time = 0.0
         self.intrusion_integral = 0.0
+        self.offroad_integral = 0.0
+        self.offroad_time = 0.0
         self.n_collision_steps = 0
         self.n_collision_events = 0
         self.min_h_S_run = math.inf
@@ -1054,6 +1061,7 @@ class ReplayEnv:
             robot_theta=self.robot.theta,
             robot_history=robot_history,
             arena=self.scene.arena_size,
+            road_map=self.scene.road_map,
         )
 
     @staticmethod
@@ -1107,6 +1115,16 @@ class ReplayEnv:
         self.min_h_S_run = min(self.min_h_S_run, step_min_s)
         self.min_h_C_run = min(self.min_h_C_run, step_min_c)
 
+        road_map = getattr(self.scene, "road_map", None)
+        margin = C.ROAD_MARGIN_FRAC * self.scene.arena_size
+        if road_map is not None and road_map.has_geometry:
+            on_road = float(road_map.road_margin(self.robot.pos[None, :])[0])
+        else:
+            on_road = math.inf
+        excess = max(0.0, margin - on_road)
+        self.offroad_integral += excess * self.dt
+        self.offroad_time += self.dt * float(excess > 0.0)
+
         reached = self._robot_reached_goal()
         froze = (not reached) and robot_speed < 1e-3
         self.freeze_time += self.dt * float(froze)
@@ -1119,6 +1137,8 @@ class ReplayEnv:
             min_h_C=step_min_c,
             collision=bool(violating.any()),
             froze=froze,
+            offroad_integral=self.offroad_integral,
+            offroad_time=self.offroad_time,
         )
 
     @property
@@ -1127,4 +1147,5 @@ class ReplayEnv:
             self.travel_time
             + self.intrusion_integral
             + C.LAMBDA_FREEZE * self.freeze_time
+            + C.LAMBDA_OFFROAD * self.offroad_integral
         )

@@ -210,8 +210,15 @@ the ORCA velocity, and any residual overlap is resolved positionally.
 - `min_ade` / `min_fde` — best-of-K over multimodal samples (K=1 for unimodal).
 - `h_S = ||p_R - p_m||^2 - D_S^2` (hard, `>= 0`), `h_C = ||p_R - p_m||^2 - D_C^2`
   (safety), per Eq. (2).
-- `J = T_travel + lambda_1 * sum_m integral max(0, -h_C^m) dt + lambda_2 * T_freeze`
-  (Eq. 3) via `metrics.navigation_cost` / `summarize_trial`.
+- `J = T_travel + lambda_1 * sum_m integral max(0, -h_C^m) dt
+  + lambda_2 * T_freeze + lambda_3 * integral max(0, margin - road_margin) dt`
+  (Eq. 3 extended with the off-road term) via
+  `metrics.navigation_cost` / `summarize_trial`.
+- `road_margin` is positive inside the road union and non-positive off-road; the
+  generated sites build it from corridor widths, while CMOT replays use their
+  road/walkable polygons (`construction_nav/map.py`). The
+  buffer is `ROAD_MARGIN_FRAC * arena`; the integral and time off-road are
+  reported per trial.
 
 ## Predictors
 
@@ -231,7 +238,13 @@ hist    (N, T, 2)   past positions / arena
 future  (N, H, 2)   true future positions / arena
 kind    (N,)        human / vehicle / robot
 state   (N,)        working / moving
+map     (N, G, G)   ego-centric road/off-road patch / context
 ```
+
+The map patch is heading-aligned and centred on each entity; positive values are
+on-road, negative off-road, zero at the edge. It is the explicit environment
+input the predictors lacked before: a GRU/transformer token alone cannot know
+where the corridors are.
 
 Train/val/test datasets use disjoint seeds, and generation is pure `numpy` so the
 core package keeps working without PyTorch.
@@ -239,9 +252,11 @@ core package keeps working without PyTorch.
 ### Diffusion (`predict/diffusion.py`)
 
 A deliberately small MotionDiffuser: a GRU history encoder (history + last
-position + velocity + kind/state embeddings) feeding a transformer block over the
-`N` entity tokens — that self-attention is what makes the forecast *joint* — and a
-DDIM sampler returning `K` samples. Three design choices matter on a CPU budget:
+position + velocity + kind/state embeddings), a small CNN encoder for the local
+road/off-road patch, and a transformer block over the `N` entity tokens — that
+self-attention is what makes the forecast *joint* — and a DDIM sampler returning
+`K` samples. The map branch is shared by both learned predictors. Three design
+choices matter on a CPU budget:
 
 - **x0-prediction** (not noise-prediction), which is far more stable for a small
   model and few sampling steps;
@@ -274,8 +289,10 @@ step it:
    the graph route at several speed scales and heading offsets.
 3. **Scores** each manoeuvre with the Eq. (3) ingredients against every predicted
    mode and the *per-type* `D_S` / `D_C`: a progress term (travel-time proxy),
-   `lambda_1 * sum max(0, -h_C)`, `lambda_2 * T_freeze`, and a hard-constraint
-   feasibility test `h_S >= 0` in every mode with non-zero weight.
+   `lambda_1 * sum max(0, -h_C)`, `lambda_2 * T_freeze`, the off-road deficit
+   `lambda_3 * sum max(0, margin - road_margin)` along the candidate path, and a
+   hard-constraint feasibility test `h_S >= 0` in every mode with non-zero
+   weight.
 4. **Filters** the chosen command through a reactive clearance guard that scales
    the speed to zero as the clearance to any agent vanishes, enforcing the hard
    constraint against the *real* state even when the forecast is wrong. If no
@@ -399,9 +416,9 @@ step. Penetration was 0.6 cm (seed 105) and 2.7 cm (seed 115). The two
 path-following and ORCA contacts on these seeds are the same phenomenon.
 
 **Not yet measured — pending predictor retraining.** The learned rows below are
-from the previous dynamics (social-force agents, single-goal trials), so their
-`J` and travel time are not comparable with the table above. They are kept only
-as a record, not as results:
+from the previous dynamics (social-force agents, single-goal trials) and predate
+the road/off-road map input, so their `J` and travel time are not comparable with
+the table above. They are kept only as a record, not as results:
 
 | planner (stale) | success | collision steps | `J` | travel (s) | intrusion |
 |---|---|---|---|---|---|
@@ -461,6 +478,17 @@ Robotarium web portal. It runs the shipped `social_navigation` case (seed 11,
 five agents) with the fixed-radius baseline, initialization enabled, the barrier
 certificate on every GRITSBot, and writes `robotarium_result.npy`,
 `robotarium_poses.npy`, and `site_trajectories.npy` to the working directory.
+
+The run enables the simulator figure (`show_figure=True`) because the Robotarium
+scales that figure to the testbed and projects it onto the arena floor. The
+submission draws the construction site into the same axes (corridors,
+workstations, planned route, start, and goal) so the floor shows the worksite, not
+just six anonymous robots. If the portal cannot create a figure, the bridge warns
+and retries headless so the experiment data is still produced. The portal log's
+`Unable to import Axes3D` warning is harmless: the simulator renders a 2D axes,
+and no 3D projection is used. The submitted hardware artifact uses the
+fixed-radius baseline and predates the map-aware predictors; the map-aware
+planner is evaluated in simulation.
 
 Build the single upload file and run the exact generated code locally first:
 
@@ -662,6 +690,7 @@ construction_nav/
   dynamics.py       unicycle / bicycle integrators
   orca.py           ORCA half-planes and the 2-D velocity solver
   env.py            generate_scene + ConstructionEnv (closed loop)
+  map.py            road/off-road geometry, margin, and local map patches
   metrics.py        ADE / FDE / barriers / cost J
   evaluate.py       open-loop predictor evaluation (ADE/FDE vs H, M)
   trials.py         randomized-trial planner evaluation (cost J, ablations)
@@ -696,9 +725,14 @@ Implementation is complete across the three vertical slices. Natural next steps:
   squared distances per Eq. (2). ORCA uses `max(D_S_i, D_S_j)` as the pair's
   combined radius, which equals Eq. (2)'s `D_S` for human–robot pairs and is
   conservative (keeps the vehicle's larger radius) for vehicles.
-- The environment no longer has circular high-risk zones; "high-risk" is the
-  off-highway ground shown by the hazard hatch. Eq. (3) was never a function of
-  the zones, so the cost model is unchanged.
+- High-risk zones are represented explicitly as the off-road complement of the
+  road union (`map.py`), and Eq. (3) now includes an off-road deficit term. The
+  hazard hatch is only the rendering of the same geometry. The learned
+  predictors receive a local road/off-road patch; the planner scores its own
+  candidate paths against the map.
+- Only the robot is penalised for leaving the road. Agents still follow their
+  graph routes without an off-road controller term, so the proposal's "all
+  agents navigate around high-risk zones" remains a documented deviation.
 - Agent counts run 5–19 non-robot agents (6–20 entities). At the top of that
   range the peripheral ring is densely packed, so workstation separations relax
   and the spawn clearances become soft (never below `D_S`).

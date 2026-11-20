@@ -1,8 +1,9 @@
 """Randomized-trial evaluation of robot planners (design Section 5).
 
 Runs a planner on a batch of randomized construction sites and aggregates the
-Eq. (3) cost ``J = T_travel + lambda_1 * integral(max(0, -h_C)) + lambda_2 * T_freeze``
-together with success, collision and freeze statistics. Used by
+Eq. (3) cost ``J = T_travel + lambda_1 * integral(max(0, -h_C))
++ lambda_2 * T_freeze + lambda_3 * offroad_integral`` together with success,
+collision, freeze, and off-road statistics. Used by
 ``scripts/evaluate_planners.py`` for the planner comparison, the ``lambda_1``
 sweep and the failure-case study.
 """
@@ -32,6 +33,8 @@ class TrialResult:
     freeze_time: float
     n_collision_steps: int
     J: float
+    offroad_integral: float = 0.0
+    offroad_time: float = 0.0
     goals_reached: int = 0
     # Distinct contact episodes, summed over agents: an agent that stays inside
     # the hard radius for ten steps contributes one, not ten.
@@ -50,6 +53,7 @@ def run_trial(
     max_steps: int = DEFAULT_MAX_STEPS,
     lambda_intrusion: float = 1.0,
     lambda_freeze: float = 0.5,
+    lambda_offroad: float | None = None,
     return_env: bool = False,
 ) -> TrialResult | tuple[TrialResult, ConstructionEnv]:
     """Run one closed-loop trial and summarise it.
@@ -67,7 +71,7 @@ def run_trial(
             if not env.advance_robot_goal():
                 reached = True
                 break
-    summary = summarize_trial(env, lambda_intrusion, lambda_freeze)
+    summary = summarize_trial(env, lambda_intrusion, lambda_freeze, lambda_offroad)
     result = TrialResult(
         seed=int(seed),
         num_agents=int(num_agents),
@@ -77,6 +81,8 @@ def run_trial(
         freeze_time=float(summary["freeze_time"]),
         n_collision_steps=int(summary["n_collision_steps"]),
         J=float(summary["J"]),
+        offroad_integral=float(summary["offroad_integral"]),
+        offroad_time=float(summary["offroad_time"]),
         goals_reached=int(env.robot.goals_reached),
         n_collision_events=int(summary["n_collision_events"]),
     )
@@ -125,6 +131,14 @@ class PlannerReport:
         return self._mean("freeze_time")
 
     @property
+    def mean_offroad_integral(self) -> float:
+        return self._mean("offroad_integral")
+
+    @property
+    def mean_offroad_time(self) -> float:
+        return self._mean("offroad_time")
+
+    @property
     def n_collisions(self) -> int:
         """Total contact episodes over all trials (the headline count)."""
         return int(sum(t.n_collision_events for t in self.trials))
@@ -146,6 +160,8 @@ class PlannerReport:
             "mean_travel_time": self.mean_travel_time,
             "mean_intrusion": self.mean_intrusion,
             "mean_freeze_time": self.mean_freeze_time,
+            "mean_offroad_integral": self.mean_offroad_integral,
+            "mean_offroad_time": self.mean_offroad_time,
             "trials": [t.__dict__ for t in self.trials],
         }
 
@@ -158,6 +174,7 @@ def evaluate_planners(
     max_steps: int = DEFAULT_MAX_STEPS,
     lambda_intrusion: float = 1.0,
     lambda_freeze: float = 0.5,
+    lambda_offroad: float | None = None,
     log=print,
 ) -> dict[str, PlannerReport]:
     """Run every planner on the same randomized sites and aggregate."""
@@ -170,7 +187,7 @@ def evaluate_planners(
                 run_trial(
                     planner, seed, num_agents=num_agents, arena=arena,
                     max_steps=max_steps, lambda_intrusion=lambda_intrusion,
-                    lambda_freeze=lambda_freeze,
+                    lambda_freeze=lambda_freeze, lambda_offroad=lambda_offroad,
                 )
             )
         reports[name] = report

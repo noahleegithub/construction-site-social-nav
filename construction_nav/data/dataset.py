@@ -21,17 +21,25 @@ class WindowDataset(TorchDataset):
         self.future = torch.as_tensor(data.future, dtype=torch.float32)
         self.kind = torch.as_tensor(data.kind, dtype=torch.long)
         self.state = torch.as_tensor(data.state, dtype=torch.long)
+        self.map = (
+            torch.as_tensor(data.map, dtype=torch.float32)
+            if data.map is not None
+            else None
+        )
 
     def __len__(self) -> int:
         return int(self.hist.shape[0])
 
     def __getitem__(self, i: int):
-        return {
+        item = {
             "hist": self.hist[i],
             "kind": self.kind[i],
             "state": self.state[i],
             "future": self.future[i],
         }
+        if self.map is not None:
+            item["map"] = self.map[i]
+        return item
 
 
 def make_loader(
@@ -53,9 +61,12 @@ def make_loader(
 
 def batch_to_tensors(batch: dict) -> dict:
     """Move a loader batch to float/long tensors (no-op for CPU-only setups)."""
-    return {
+    out = {
         "hist": batch["hist"],
         "kind": batch["kind"],
         "state": batch["state"],
         "future": batch["future"],
     }
+    if "map" in batch:
+        out["map"] = batch["map"]
+    return out

@@ -12,12 +12,33 @@ import torch
 import torch.nn as nn
 
 
+class MapEncoder(nn.Module):
+    """Encodes a local road/off-road patch into a ``d_model`` embedding."""
+
+    def __init__(self, d_model: int = 64) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(1, 8, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(8, 16, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d(2),
+            nn.Flatten(),
+            nn.Linear(16 * 2 * 2, d_model),
+        )
+
+    def forward(self, patch: torch.Tensor) -> torch.Tensor:
+        return self.net(patch)
+
+
 class EntityEncoder(nn.Module):
-    """Encodes per-entity history into a ``d_model`` embedding.
+    """Encodes per-entity history and local map into a ``d_model`` embedding.
 
     A GRU over the ``(T, 2)`` past positions, plus learned embeddings for the
     entity type and activity state, so the model can tell humans, vehicles and
-    the robot apart (Section 3's heterogeneity).
+    the robot apart (Section 3's heterogeneity). An optional local road/off-road
+    patch is encoded by a small CNN and added to the token.
     """
 
     def __init__(self, d_model: int = 64, n_kinds: int = 3, n_states: int = 2) -> None:
@@ -31,15 +52,25 @@ class EntityEncoder(nn.Module):
         # learned models match it instead of having to rediscover finite
         # differences from a small GRU.
         self.motion = nn.Linear(4, d_model)
+        self.map = MapEncoder(d_model)
         self.norm = nn.LayerNorm(d_model)
 
-    def forward(self, hist: torch.Tensor, kind: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hist: torch.Tensor,
+        kind: torch.Tensor,
+        state: torch.Tensor,
+        map_patch: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         b, n, t, _ = hist.shape
         h, _ = self.gru(hist.reshape(b * n, t, 2))
         h = h[:, -1].reshape(b, n, self.d_model)
         vel = hist[:, :, -1, :] - hist[:, :, -2, :]
         motion = torch.cat([hist[:, :, -1, :], vel], dim=-1)
         h = h + self.kind(kind) + self.state(state) + self.motion(motion)
+        if map_patch is not None:
+            patch = map_patch.reshape(b * n, 1, map_patch.shape[-2], map_patch.shape[-1])
+            h = h + self.map(patch).reshape(b, n, self.d_model)
         return self.norm(h)
 
 

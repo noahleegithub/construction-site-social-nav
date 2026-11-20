@@ -6,12 +6,27 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
+import matplotlib
+
+matplotlib.use("Agg", force=True)
+
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
 from construction_nav.planner import FixedRadiusPlanner, OrcaPlanner
 from construction_nav.robotarium import submission
-from construction_nav.robotarium.bridge import _report_errors
+from construction_nav.robotarium.arena import (
+    BOUNDARIES,
+    RobotariumTransform,
+    robotarium_scene,
+)
+from construction_nav.robotarium.bridge import (
+    _construct_robotarium,
+    _draw_overlay,
+    _report_errors,
+)
+from construction_nav.robotarium.overlay import draw_site_overlay
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -67,7 +82,8 @@ def test_main_uses_hardware_safe_settings(monkeypatch, tmp_path):
     kwargs = seen["trial_kwargs"]
     assert kwargs["skip_initialization"] is False
     assert kwargs["barrier_mode"] == "all"
-    assert kwargs["show_figure"] is False
+    assert kwargs["show_figure"] is True
+    assert kwargs["overlay"] is submission.draw_site_overlay
     assert kwargs["report_errors"] is True
     assert kwargs["max_steps"] == submission.MAX_STEPS
     assert isinstance(kwargs["planner"], FixedRadiusPlanner)
@@ -107,7 +123,8 @@ def test_builder_emits_one_self_contained_python_file(tmp_path):
     assert builder.ENTRY in modules
     assert "construction_nav.predict" in modules
     assert "construction_nav.predict.constant_velocity" in modules
-    # The learned predictors and renderers are not part of this hardware run.
+    assert "construction_nav.robotarium.overlay" in modules
+    # The learned predictors and the Agg-only renderer are not part of this run.
     assert "construction_nav.predict.diffusion" not in modules
     assert "construction_nav.predict.nets" not in modules
     assert "construction_nav.render" not in modules
@@ -143,3 +160,67 @@ def test_report_errors_prefers_debug_and_supports_legacy_api():
     _report_errors(Current())
     _report_errors(Legacy())
     assert calls == ["debug", "legacy"]
+
+
+def test_construct_robotarium_falls_back_to_headless():
+    calls = []
+
+    class FakeRobotarium:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+            if kwargs["show_figure"]:
+                raise RuntimeError("no display")
+
+    with pytest.warns(RuntimeWarning, match="figure unavailable"):
+        robotarium = _construct_robotarium(
+            FakeRobotarium, {"show_figure": True, "number_of_robots": 6}
+        )
+
+    assert isinstance(robotarium, FakeRobotarium)
+    assert [call["show_figure"] for call in calls] == [True, False]
+    assert calls[1]["number_of_robots"] == 6
+
+
+def test_construct_robotarium_does_not_hide_headless_failures():
+    class Broken:
+        def __init__(self, **kwargs):
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _construct_robotarium(Broken, {"show_figure": False})
+
+
+def test_overlay_draws_site_and_preserves_limits():
+    scene = robotarium_scene(seed=11, num_agents=5)
+    transform = RobotariumTransform(scene.arena_size)
+    fig, ax = plt.subplots()
+    ax.set_xlim(BOUNDARIES[0] - 0.05, BOUNDARIES[1] + 0.05)
+    ax.set_ylim(BOUNDARIES[2] - 0.05, BOUNDARIES[3] + 0.05)
+    before = (ax.get_xlim(), ax.get_ylim())
+
+    draw_site_overlay(ax, transform, scene)
+
+    assert ax.patches
+    assert (ax.get_xlim(), ax.get_ylim()) == before
+    plt.close(fig)
+
+
+def test_overlay_failure_is_warned_not_raised():
+    class FakeRps:
+        _axes_handle = object()
+
+    def broken(axes, transform, scene):
+        raise RuntimeError("bad backend")
+
+    with pytest.warns(RuntimeWarning, match="overlay could not be drawn"):
+        _draw_overlay(FakeRps(), broken, None, None)
+
+
+def test_overlay_is_skipped_without_a_figure():
+    class HeadlessRps:
+        _axes_handle = None
+
+    def should_not_run(axes, transform, scene):
+        pytest.fail("overlay should be skipped without a figure")
+
+    _draw_overlay(HeadlessRps(), should_not_run, None, None)

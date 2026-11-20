@@ -165,6 +165,8 @@ class Scene:
     n_vehicle_stations: int = C.N_VEHICLE_STATIONS
     n_junctions: int = C.N_JUNCTIONS
     layout: "C.Layout | None" = None
+    #: Explicit road/off-road geometry; built lazily by the environment if None.
+    road_map: "RoadMap | None" = None
 
     @property
     def num_humans(self) -> int:

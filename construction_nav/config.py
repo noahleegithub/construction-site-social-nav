@@ -147,6 +147,14 @@ HORIZON_STEPS = 16                # forecast horizon H
 HISTORY_STEPS = 8                 # observation window length
 LAMBDA_INTRUSION = 1.0            # lambda_1: safety-radius intrusion weight
 LAMBDA_FREEZE = 0.5               # lambda_2: freezing-time weight
+LAMBDA_OFFROAD = 2.0              # lambda_3: off-road distance-time weight
+ROAD_MARGIN_FRAC = 0.02           # road buffer as a fraction of the arena
+
+# Local road/off-road patch fed to the learned predictors. The context is a
+# fraction of the arena so the same patch covers 12 m at the 60 m reference site
+# and 0.6 m on the miniature Robotarium site.
+MAP_CONTEXT_FRAC = 0.2
+MAP_PATCH = 32
 
 # ---------------------------------------------------------------------------
 # Robotarium bridge (arena is 3.2 m x 2.0 m; unicycle robots only)

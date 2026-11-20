@@ -72,6 +72,10 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=4000)
     parser.add_argument("--lambda-intrusion", type=float, default=1.0)
     parser.add_argument("--lambda-freeze", type=float, default=0.5)
+    parser.add_argument(
+        "--lambda-offroad", type=float, default=C.LAMBDA_OFFROAD,
+        help="weight on the road-margin deficit in J",
+    )
     parser.add_argument("--lambda-sweep", type=float, nargs="+",
                         default=[0.0, 0.5, 1.0, 2.0, 5.0])
     parser.add_argument("--failure-scan", type=int, default=32,
@@ -100,22 +104,28 @@ def main() -> None:
         "fixed-radius avoidance + perfect trajectory forecasting": (
             FixedRadiusPlanner(use_oracle=True)
         ),
-        "MPC + perfect trajectory forecasting": JointPlanner(oracle=True),
+        "MPC + perfect trajectory forecasting": JointPlanner(
+            oracle=True, lambda_offroad=args.lambda_offroad
+        ),
     }
     if args.baselines_only:
         predictors = {}
     for name, predictor in predictors.items():
-        planners[f"joint planner ({name})"] = JointPlanner(predictor=predictor)
+        planners[f"joint planner ({name})"] = JointPlanner(
+            predictor=predictor, lambda_offroad=args.lambda_offroad
+        )
     if "diffusion" in predictors:
         planners["joint planner (diffusion + safety diffusion)"] = JointPlanner(
-            predictor=predictors["diffusion"], safety_diffusion=True
+            predictor=predictors["diffusion"],
+            safety_diffusion=True,
+            lambda_offroad=args.lambda_offroad,
         )
 
     print(f"\n=== planner comparison (M={args.agents}, {len(seeds)} trials) ===")
     reports = evaluate_planners(
         planners, seeds, num_agents=args.agents, arena=args.arena,
         max_steps=args.max_steps, lambda_intrusion=args.lambda_intrusion,
-        lambda_freeze=args.lambda_freeze,
+        lambda_freeze=args.lambda_freeze, lambda_offroad=args.lambda_offroad,
     )
     written = plot_planner_comparison(reports, args.out_dir)
 
@@ -130,6 +140,7 @@ def main() -> None:
                     predictor=predictors["diffusion"],
                     lambda_intrusion=lam,
                     lambda_freeze=args.lambda_freeze,
+                    lambda_offroad=args.lambda_offroad,
                     hard_filter=guarded,
                 )
                 report = list(
@@ -138,6 +149,7 @@ def main() -> None:
                         arena=args.arena, max_steps=args.max_steps,
                         lambda_intrusion=args.lambda_intrusion,
                         lambda_freeze=args.lambda_freeze,
+                        lambda_offroad=args.lambda_offroad,
                     ).values()
                 )[0]
                 sweep[float(lam)] = report
@@ -152,6 +164,7 @@ def main() -> None:
             predictor=predictors["diffusion"],
             lambda_intrusion=args.lambda_intrusion,
             lambda_freeze=args.lambda_freeze,
+            lambda_offroad=args.lambda_offroad,
         )
         failures = collect_failure_cases(
             planner, range(args.seed_start, args.seed_start + args.failure_scan),
@@ -170,6 +183,7 @@ def main() -> None:
         "seed_start": args.seed_start,
         "lambda_intrusion": args.lambda_intrusion,
         "lambda_freeze": args.lambda_freeze,
+        "lambda_offroad": args.lambda_offroad,
         "planners": {name: r.to_json() for name, r in reports.items()},
         "lambda_sweep": {
             series: {
@@ -190,6 +204,8 @@ def main() -> None:
                 "n_collision_steps": r.n_collision_steps,
                 "n_collision_events": r.n_collision_events,
                 "travel_time": r.travel_time,
+                "offroad_integral": r.offroad_integral,
+                "offroad_time": r.offroad_time,
             }
             for r, _env in failures
         ],

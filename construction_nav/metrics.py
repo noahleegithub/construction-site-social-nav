@@ -117,12 +117,19 @@ def navigation_cost(
     freeze_time: float,
     lambda_intrusion: float = 1.0,
     lambda_freeze: float = 0.5,
+    offroad_integral: float = 0.0,
+    lambda_offroad: float = 0.0,
 ) -> float:
-    """``J = T_travel + lambda_1 * integral(max(0, -h_C)) + lambda_2 * T_freeze``."""
+    """``J`` including the road-margin deficit term.
+
+    ``J = T_travel + lambda_1 * integral(max(0, -h_C))
+    + lambda_2 * T_freeze + lambda_3 * offroad_integral``.
+    """
     return float(
         travel_time
         + lambda_intrusion * intrusion_integral
         + lambda_freeze * freeze_time
+        + lambda_offroad * offroad_integral
     )
 
 
@@ -130,22 +137,32 @@ def summarize_trial(
     env,
     lambda_intrusion: float = 1.0,
     lambda_freeze: float = 0.5,
+    lambda_offroad: float | None = None,
 ) -> dict:
     """Collapse a finished :class:`~construction_nav.env.ConstructionEnv` run.
 
-    Returns travel/intrusion/freeze components of Eq. (3) plus collision stats.
+    Returns travel/intrusion/freeze/off-road components of Eq. (3) plus collision
+    stats. ``lambda_offroad`` defaults to the configured weight.
     """
+    if lambda_offroad is None:
+        from construction_nav import config as C
+
+        lambda_offroad = C.LAMBDA_OFFROAD
     J = navigation_cost(
         env.travel_time,
         env.intrusion_integral,
         env.freeze_time,
         lambda_intrusion=lambda_intrusion,
         lambda_freeze=lambda_freeze,
+        offroad_integral=getattr(env, "offroad_integral", 0.0),
+        lambda_offroad=lambda_offroad,
     )
     return {
         "travel_time": env.travel_time,
         "intrusion_integral": env.intrusion_integral,
         "freeze_time": env.freeze_time,
+        "offroad_integral": getattr(env, "offroad_integral", 0.0),
+        "offroad_time": getattr(env, "offroad_time", 0.0),
         "n_collision_steps": env.n_collision_steps,
         "n_collision_events": env.n_collision_events,
         "collided": env.n_collision_steps > 0,

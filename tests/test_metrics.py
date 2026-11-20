@@ -62,4 +62,7 @@ def test_summarize_trial():
     for _ in range(20):
         env.step()
     summary = metrics.summarize_trial(env)
-    assert set(summary) >= {"travel_time", "intrusion_integral", "freeze_time", "J", "collided"}
+    assert set(summary) >= {
+        "travel_time", "intrusion_integral", "freeze_time", "J", "collided",
+        "offroad_integral", "offroad_time",
+    }

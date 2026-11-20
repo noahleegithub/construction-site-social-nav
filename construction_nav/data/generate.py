@@ -7,6 +7,7 @@ A *sample* is one observation window and the future it should forecast, for all
     future  (N, H, 2)       true future positions, normalised by the arena
     kind    (N,)            entity type id (human / vehicle / robot)
     state   (N,)            working / moving flag at the window's last frame
+    map     (N, G, G)       ego-centric road/off-road patch, normalised
 
 Positions are divided by the arena side length, so a single model trained on the
 60 m reference site transfers exactly to the miniature Robotarium site (the
@@ -47,6 +48,8 @@ class Dataset:
     state: np.ndarray       # (S, N) int8
     arena: float
     dt: float
+    #: Ego-centric local road/off-road patches, ``(S, N, G, G)`` float32.
+    map: np.ndarray | None = None
 
     def __len__(self) -> int:
         return int(self.hist.shape[0])
@@ -64,6 +67,22 @@ class Dataset:
         return int(self.future.shape[2])
 
 
+def _headings_at(pos: np.ndarray, index: int) -> np.ndarray:
+    """Unit heading for every entity at frame ``index`` from the trajectory."""
+    n = pos.shape[0]
+    heading = np.tile(np.array([1.0, 0.0]), (n, 1))
+    unresolved = np.ones(n, dtype=bool)
+    for j in range(index, 0, -1):
+        delta = pos[:, j] - pos[:, j - 1]
+        length = np.linalg.norm(delta, axis=-1)
+        moving = unresolved & (length > 1e-9)
+        heading[moving] = delta[moving] / length[moving, None]
+        unresolved &= ~moving
+        if not unresolved.any():
+            break
+    return heading
+
+
 def episode_windows(
     scene,
     steps: int = 100,
@@ -71,8 +90,8 @@ def episode_windows(
     planner=None,
     history: int = C.HISTORY_STEPS,
     horizon: int = C.HORIZON_STEPS,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Roll one scene out and slice it into ``(hist, future, kind, state)`` windows."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Roll one scene out into ``(hist, future, kind, state, map)`` windows."""
     env = ConstructionEnv(scene, dt=dt)
     state_seq: list[list[int]] = [[STATE_TO_ID[a.state] for a in scene.agents]]
     for _ in range(steps):
@@ -95,22 +114,45 @@ def episode_windows(
 
     kind = np.array([KIND_TO_ID[a.kind] for a in scene.agents] + [ROBOT_KIND_ID], dtype=np.int8)
 
-    hists, futures, kinds, state0 = [], [], [], []
+    road_map = getattr(scene, "road_map", None)
+    context = C.MAP_CONTEXT_FRAC * float(scene.arena_size)
+
+    hists, futures, kinds, state0, maps = [], [], [], [], []
     for i in range(history - 1, t_total - horizon):
         hists.append(pos[:, i - history + 1 : i + 1, :])
         futures.append(pos[:, i + 1 : i + horizon + 1, :])
         kinds.append(kind)
         state0.append(states[:, i])
+        if road_map is not None and road_map.has_geometry:
+            headings = _headings_at(pos, i)
+            maps.append(
+                np.stack(
+                    [
+                        road_map.patch(pos[k, i], headings[k], context, C.MAP_PATCH)
+                        for k in range(n)
+                    ],
+                    axis=0,
+                )
+            )
+        else:
+            maps.append(np.zeros((n, C.MAP_PATCH, C.MAP_PATCH), np.float32))
 
     if not hists:
         empty = np.zeros((0, n, history, 2), np.float32)
-        return empty, np.zeros((0, n, horizon, 2), np.float32), np.zeros((0, n), np.int8), np.zeros((0, n), np.int8)
+        return (
+            empty,
+            np.zeros((0, n, horizon, 2), np.float32),
+            np.zeros((0, n), np.int8),
+            np.zeros((0, n), np.int8),
+            np.zeros((0, n, C.MAP_PATCH, C.MAP_PATCH), np.float32),
+        )
 
     return (
         np.asarray(hists, dtype=np.float32),
         np.asarray(futures, dtype=np.float32),
         np.asarray(kinds, dtype=np.int8),
         np.asarray(state0, dtype=np.int8),
+        np.asarray(maps, dtype=np.float32),
     )
 
 
@@ -125,10 +167,10 @@ def build_dataset(
     normalize: bool = True,
 ) -> Dataset:
     """Generate a dataset by rolling out one scene per seed."""
-    hists, futures, kinds, states = [], [], [], []
+    hists, futures, kinds, states, maps = [], [], [], [], []
     for seed in seeds:
         scene = generate_scene(seed=int(seed), num_agents=num_agents, arena=arena)
-        h, f, k, s = episode_windows(
+        h, f, k, s, m = episode_windows(
             scene, steps=steps, planner=planner, history=history, horizon=horizon
         )
         if len(h):
@@ -136,6 +178,7 @@ def build_dataset(
             futures.append(f)
             kinds.append(k)
             states.append(s)
+            maps.append(m)
 
     if not hists:
         raise RuntimeError("no windows generated; increase `steps`")
@@ -144,12 +187,21 @@ def build_dataset(
     future = np.concatenate(futures, axis=0)
     kind = np.concatenate(kinds, axis=0)
     state = np.concatenate(states, axis=0)
+    map_patches = np.concatenate(maps, axis=0)
 
     if normalize:
         hist = hist / arena
         future = future / arena
 
-    return Dataset(hist=hist, future=future, kind=kind, state=state, arena=arena, dt=C.DT)
+    return Dataset(
+        hist=hist,
+        future=future,
+        kind=kind,
+        state=state,
+        arena=arena,
+        dt=C.DT,
+        map=map_patches,
+    )
 
 
 def save_dataset(path: str | Path, data: Dataset) -> Path:
@@ -164,6 +216,7 @@ def save_dataset(path: str | Path, data: Dataset) -> Path:
         state=data.state,
         arena=np.float32(data.arena),
         dt=np.float32(data.dt),
+        map=data.map if data.map is not None else np.zeros((0,), np.float32),
     )
     return path
 
@@ -178,6 +231,11 @@ def load_dataset(path: str | Path) -> Dataset:
             state=z["state"].astype(np.int8),
             arena=float(z["arena"]),
             dt=float(z["dt"]),
+            map=(
+                z["map"].astype(np.float32)
+                if "map" in z and z["map"].ndim == 4
+                else None
+            ),
         )
 
 

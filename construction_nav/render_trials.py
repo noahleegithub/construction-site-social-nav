@@ -110,6 +110,8 @@ def plot_trial(
         "freeze_time": env.freeze_time,
         "n_collision_steps": env.n_collision_steps,
         "n_collision_events": env.n_collision_events,
+        "offroad_integral": env.offroad_integral,
+        "offroad_time": env.offroad_time,
     }
     return [png, pdf], summary
 

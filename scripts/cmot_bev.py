@@ -504,6 +504,8 @@ def main() -> int:
             "travel_time": env.travel_time,
             "freeze_time": env.freeze_time,
             "intrusion_integral": env.intrusion_integral,
+            "offroad_integral": env.offroad_integral,
+            "offroad_time": env.offroad_time,
             "n_collision_steps": env.n_collision_steps,
             "n_collision_events": env.n_collision_events,
             "min_h_S": float(env.min_h_S_run),

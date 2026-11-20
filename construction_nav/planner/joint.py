@@ -15,7 +15,8 @@ model-predictive controller:
 3. **Score.** Each manoeuvre is scored with the Eq. (3) ingredients against every
    predicted mode, using the *per-type* ``D_S`` / ``D_C``: a progress term (a
    travel-time proxy), the soft safety integral ``lambda_1 * sum max(0, -h_C)``,
-   the freeze penalty ``lambda_2 * T_freeze``, and a hard-constraint feasibility
+   the freeze penalty ``lambda_2 * T_freeze``, the off-road deficit
+   ``lambda_3 * max(0, margin - road_margin)``, and a hard-constraint feasibility
    test on ``h_S >= 0``.
 4. **Filter.** The chosen command is passed through a reactive clearance guard
    that scales the speed to zero as the robot approaches ``D_S`` -- this enforces
@@ -63,6 +64,7 @@ class JointPlanner(Planner):
         heading_offsets_deg: tuple[float, ...] = (-25.0, 0.0, 25.0),
         lambda_intrusion: float = 1.0,
         lambda_freeze: float = 0.5,
+        lambda_offroad: float = C.LAMBDA_OFFROAD,
         hard_filter: bool = True,
         guard_factor: float = 0.5,
         safety_diffusion: bool = False,
@@ -76,6 +78,7 @@ class JointPlanner(Planner):
         self.heading_offsets = np.deg2rad(np.asarray(heading_offsets_deg, dtype=float))
         self.lambda_intrusion = lambda_intrusion
         self.lambda_freeze = lambda_freeze
+        self.lambda_offroad = lambda_offroad
         self.hard_filter = hard_filter
         self.guard_factor = guard_factor
         self.safety_diffusion = safety_diffusion
@@ -203,10 +206,16 @@ class JointPlanner(Planner):
         progress = start_d - end_d                          # > 0 towards the goal
 
         freeze = float(candidate.freeze) * steps * env.dt
+        offroad = 0.0
+        if env.scene.road_map is not None and env.scene.road_map.has_geometry:
+            margin = C.ROAD_MARGIN_FRAC * env.scene.arena_size
+            road_margin = env.scene.road_map.road_margin(robot_path)
+            offroad = float(np.sum(np.maximum(0.0, margin - road_margin))) * env.dt
         cost = (
             -progress
             + self.lambda_intrusion * soft
             + self.lambda_freeze * freeze
+            + self.lambda_offroad * offroad
         )
         return cost, hard
 

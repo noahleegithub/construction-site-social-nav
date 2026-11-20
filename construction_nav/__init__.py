@@ -18,6 +18,7 @@ entities    : dataclasses (nodes, highways, agents, robot, scene).
 graph       : graph construction and polyline helpers.
 dynamics    : unicycle and bicycle integrators.
 env         : scene generation and the closed-loop simulation.
+map         : road/off-road geometry and local map patches.
 metrics     : ADE / FDE, control-barrier terms, and the navigation cost J.
 evaluate    : open-loop predictor evaluation (ADE / FDE vs horizon and M).
 trials      : randomized-trial planner evaluation (cost J and ablations).

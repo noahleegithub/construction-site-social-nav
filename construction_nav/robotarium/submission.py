@@ -1,10 +1,15 @@
 """Unattended entry point for a Robotarium hardware submission.
 
-This module is deliberately small and free of command-line parsing, plotting,
-and project-relative file dependencies. The hardware portal runs the script
-without a user present, so it builds the same miniature scene used by the local
-demos, runs the fixed-radius baseline on the Robotarium API, writes the result
-to the working directory, and prints a JSON summary to the experiment log.
+This module is deliberately small and free of command-line parsing and
+project-relative file dependencies. The hardware portal runs the script without
+a user present, so it builds the same miniature scene used by the local demos,
+runs the fixed-radius baseline on the Robotarium API, writes the result to the
+working directory, and prints a JSON summary to the experiment log.
+
+The simulator's figure is what the Robotarium scales to the testbed and projects
+onto the arena floor, so the run enables it and draws the construction site into
+it. If the portal cannot create a figure, the bridge falls back to a headless run
+so the experiment data is still produced.
 
 The default target is the ``social_navigation`` seed shipped in
 ``figures/robotarium_demo.json`` (seed 11, five agents). The portal accepts
@@ -22,6 +27,7 @@ import numpy as np
 from construction_nav.planner import FixedRadiusPlanner, OrcaPlanner
 from construction_nav.robotarium.arena import robotarium_scene
 from construction_nav.robotarium.bridge import run_robotarium_trial
+from construction_nav.robotarium.overlay import draw_site_overlay
 
 #: Shipped demo case: the first entry in ``figures/robotarium_demo.json``.
 CASE = "social_navigation"
@@ -29,6 +35,10 @@ SEED = 11
 NUM_AGENTS = 5
 MAX_STEPS = 2500
 PLANNER = "fixed-radius"
+
+#: The portal projects the simulator's figure onto the arena floor. Keep it on
+#: for hardware runs; the bridge drops it automatically if the display fails.
+SHOW_FIGURE = True
 
 #: Suggested value for the experiment form's estimated-duration field.
 DURATION_SECONDS = 120
@@ -77,11 +87,12 @@ def main(out_dir: str | Path = ".") -> int:
         scene,
         planner=build_planner(PLANNER),
         max_steps=MAX_STEPS,
-        show_figure=False,
+        show_figure=SHOW_FIGURE,
         sim_in_real_time=True,
         barrier_mode="all",
         skip_initialization=False,
         report_errors=True,
+        overlay=draw_site_overlay,
     )
 
     validation = {key: int(value) for key, value in result.validation.items()}

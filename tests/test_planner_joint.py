@@ -102,6 +102,18 @@ def test_joint_planner_brakes_when_all_manoeuvres_are_unsafe():
 # ---------------------------------------------------------------------------
 
 
+def test_offroad_penalty_reduces_offroad_exposure():
+    unpenalised = run_trial(
+        JointPlanner(oracle=True, lambda_offroad=0.0),
+        seed=0, num_agents=5, max_steps=400,
+    )
+    penalised = run_trial(
+        JointPlanner(oracle=True, lambda_offroad=2.0),
+        seed=0, num_agents=5, max_steps=400,
+    )
+    assert penalised.offroad_integral < unpenalised.offroad_integral
+
+
 def test_run_trial_and_report_aggregate():
     planner = JointPlanner(oracle=True)
     result = run_trial(planner, seed=0, num_agents=5, max_steps=2000)

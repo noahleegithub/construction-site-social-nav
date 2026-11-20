@@ -38,6 +38,8 @@ def test_dataset_shapes_and_normalisation():
     assert data.future.shape[:3] == (s, n, C.HORIZON_STEPS)
     assert data.kind.shape == (s, n)
     assert data.state.shape == (s, n)
+    assert data.map is not None
+    assert data.map.shape == (s, n, C.MAP_PATCH, C.MAP_PATCH)
     # Normalised positions live inside the unit square.
     assert data.hist.min() >= 0.0 and data.hist.max() <= 1.0
     assert data.future.min() >= 0.0 and data.future.max() <= 1.0
@@ -58,13 +60,15 @@ def test_dataset_round_trip(tmp_path):
     assert np.allclose(back.hist, data.hist)
     assert np.allclose(back.future, data.future)
     assert np.array_equal(back.kind, data.kind)
+    assert back.map is not None
+    assert np.allclose(back.map, data.map)
     assert back.arena == pytest.approx(data.arena)
     assert back.horizon == data.horizon
 
 
 def test_episode_windows_history_is_continuous():
     scene = generate_scene(seed=0, num_agents=5, arena=C.ARENA_SIZE)
-    hist, future, _kind, _state = episode_windows(scene, steps=40)
+    hist, future, _kind, _state, _map = episode_windows(scene, steps=40)
     # The final history frame is the last observation, and the first future frame
     # is the very next step.
     assert hist.shape[0] == future.shape[0]
@@ -80,6 +84,7 @@ def test_scale_invariance_of_dataset():
     assert big.hist.shape == small.hist.shape
     assert np.allclose(big.hist, small.hist, atol=1e-5)
     assert np.allclose(big.future, small.future, atol=1e-5)
+    assert np.allclose(big.map, small.map, atol=1e-4)
 
 
 # ---------------------------------------------------------------------------

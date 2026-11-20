@@ -11,7 +11,9 @@ validates collisions / boundaries via ``debug()``.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
 
@@ -43,11 +45,18 @@ def run_robotarium_trial(
     barrier_mode: str = "all",
     skip_initialization: bool | None = None,
     report_errors: bool = False,
+    overlay: Callable | None = None,
 ) -> RobotariumResult:
     """Run one construction-site trial on the Robotarium.
 
     ``planner`` is a callable ``(env) -> (v, omega)`` in construction units; the
     default is the environment's built-in goal-seeking controller.
+
+    ``overlay`` is an optional callable ``(axes, transform, scene)`` used to draw
+    the worksite into the simulator's figure. The Robotarium projects that figure
+    onto the arena floor, so this is how the site appears on the testbed. It is
+    only applied when a figure was actually created; drawing failures are warned
+    about rather than raised.
 
     ``barrier_mode`` controls the Robotarium's control-barrier-certificate safety
     filter: ``"all"`` (default) filters every robot -- correct because on the
@@ -82,13 +91,18 @@ def run_robotarium_trial(
     if skip_initialization is None:
         skip_initialization = C.ROBOTARIUM_SKIP_INITIALIZATION
 
-    rps = robotarium.Robotarium(
-        number_of_robots=n_robots,
-        initial_conditions=ic,
-        show_figure=show_figure,
-        sim_in_real_time=sim_in_real_time,
-        skip_initialization=skip_initialization,
+    rps = _construct_robotarium(
+        robotarium.Robotarium,
+        {
+            "number_of_robots": n_robots,
+            "initial_conditions": ic,
+            "show_figure": show_figure,
+            "sim_in_real_time": sim_in_real_time,
+            "skip_initialization": skip_initialization,
+        },
     )
+    if overlay is not None:
+        _draw_overlay(rps, overlay, transform, scene)
     barrier = create_uni_barrier_certificate() if barrier_mode != "none" else None
 
     # The Robotarium owns time (TIME_STEP); keep the environment in sync.
@@ -169,6 +183,44 @@ def run_robotarium_trial(
         site_trajectories=np.stack(site_log, axis=1),
         validation=validation,
     )
+
+
+def _construct_robotarium(cls, kwargs: dict):
+    """Build the simulator, falling back to a headless run if the figure fails.
+
+    Figure creation happens before the initialization phase, so retrying without
+    a figure is safe. A broken display backend (e.g. the portal's partial
+    Matplotlib installation) must not lose the experiment data.
+    """
+    try:
+        return cls(**kwargs)
+    except Exception as exc:  # noqa: BLE001 - the display failure is platform-specific
+        if not kwargs.get("show_figure"):
+            raise
+        warnings.warn(
+            "Robotarium figure unavailable "
+            f"({type(exc).__name__}: {exc}); running without the arena-floor "
+            "display.",
+            RuntimeWarning,
+        )
+        headless = dict(kwargs)
+        headless["show_figure"] = False
+        return cls(**headless)
+
+
+def _draw_overlay(rps, overlay: Callable, transform, scene) -> None:
+    """Apply ``overlay`` to the simulator's axes, if it created one."""
+    axes = getattr(rps, "_axes_handle", None)
+    if axes is None:
+        return
+    try:
+        overlay(axes, transform, scene)
+    except Exception as exc:  # noqa: BLE001 - rendering must not abort the run
+        warnings.warn(
+            "Arena-floor overlay could not be drawn "
+            f"({type(exc).__name__}: {exc}); continuing without it.",
+            RuntimeWarning,
+        )
 
 
 def _sync(

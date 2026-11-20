@@ -4,7 +4,9 @@
 ``ConstructionEnv`` advances it in time: heterogeneous agents follow their
 two-station routes (transitioning between ``working`` and ``moving``), avoid one
 another with **ORCA** reciprocal collision avoidance, and respect vision cones
-and blindspots, while a single robot is driven by an external policy.
+and blindspots, while a single robot is driven by an external policy. The static
+worksite also carries a :class:`~construction_nav.map.RoadMap`, which the
+observation exposes for predictors and the planner uses for the off-road cost.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import numpy as np
 from construction_nav import config as C
 from construction_nav.dynamics import step_agent, wrap_angle
 from construction_nav.entities import Agent, Highway, Node, Robot, Scene
+from construction_nav.map import RoadMap
 from construction_nav.orca import combined_radius, orca_halfplane
 from construction_nav.orca import solve as orca_solve
 from construction_nav.graph import (
@@ -235,6 +238,7 @@ def generate_scene(
             )
         )
 
+    scene.road_map = RoadMap.from_scene(scene)
     _validate_scene(scene)
     return scene
 
@@ -521,6 +525,7 @@ class Observation:
     robot_theta: float
     robot_history: np.ndarray             # (T, 2)
     arena: float = C.ARENA_SIZE           # site side length, metres (for scaling)
+    road_map: RoadMap | None = None       # explicit road/off-road geometry
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +543,8 @@ class StepInfo:
     min_h_C: float                        # min over agents of Eq. (2) safe term
     collision: bool                       # any h_S < 0 this step
     froze: bool                           # robot commanded ~zero while not done
+    offroad_integral: float = 0.0         # accumulated road-margin deficit (m*s)
+    offroad_time: float = 0.0             # seconds spent off-road
 
 
 @dataclass
@@ -557,6 +564,8 @@ class ConstructionEnv:
     travel_time: float = field(init=False, default=0.0)
     freeze_time: float = field(init=False, default=0.0)
     intrusion_integral: float = field(init=False, default=0.0)
+    offroad_integral: float = field(init=False, default=0.0)
+    offroad_time: float = field(init=False, default=0.0)
     n_collision_steps: int = field(init=False, default=0)
     # One count per agent per contact episode: incremented only when an agent
     # enters the hard radius, not on every step it stays inside it.
@@ -568,6 +577,8 @@ class ConstructionEnv:
     def __post_init__(self) -> None:
         self.rng = np.random.default_rng(self.scene.seed if self.seed is None else self.seed)
         self.layout = self.scene.resolved_layout
+        if self.scene.road_map is None:
+            self.scene.road_map = RoadMap.from_scene(self.scene)
         self.robot = Robot(
             pos=self.scene.robot_pos.copy(),
             heading=self.scene.robot_heading.copy(),
@@ -587,6 +598,8 @@ class ConstructionEnv:
         self.travel_time = 0.0
         self.freeze_time = 0.0
         self.intrusion_integral = 0.0
+        self.offroad_integral = 0.0
+        self.offroad_time = 0.0
         self.n_collision_steps = 0
         self.n_collision_events = 0
         self._contact = np.zeros(len(self.scene.agents), dtype=bool)
@@ -632,6 +645,7 @@ class ConstructionEnv:
             robot_theta=self.robot.theta,
             robot_history=robot_history,
             arena=self.scene.arena_size,
+            road_map=self.scene.road_map,
         )
 
     # -- stepping ---------------------------------------------------------
@@ -713,6 +727,17 @@ class ConstructionEnv:
         self._contact = violating
         self.intrusion_integral += float(np.sum(self._intrusions()) * self.dt)
 
+        road_margin = C.ROAD_MARGIN_FRAC * self.scene.arena_size
+        if self.scene.road_map is not None and self.scene.road_map.has_geometry:
+            on_road_margin = float(
+                self.scene.road_map.road_margin(self.robot.pos[None, :])[0]
+            )
+        else:
+            on_road_margin = float("inf")
+        offroad_excess = max(0.0, road_margin - on_road_margin)
+        self.offroad_integral += offroad_excess * self.dt
+        self.offroad_time += self.dt * float(offroad_excess > 0.0)
+
         reached = self._robot_reached_goal()
         froze = (not reached) and robot_speed < 1e-3
         self.freeze_time += self.dt * float(froze)
@@ -726,6 +751,8 @@ class ConstructionEnv:
             min_h_C=min_h_C,
             collision=collision,
             froze=froze,
+            offroad_integral=self.offroad_integral,
+            offroad_time=self.offroad_time,
         )
 
     # -- external-state sync (Robotarium bridge) --------------------------
