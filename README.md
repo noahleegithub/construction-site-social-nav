@@ -507,14 +507,17 @@ certificate** (`barrier_mode="all"` by default, since on hardware every agent is
 a physical robot), and reports both the site-frame metrics and the Robotarium's
 own `debug()` validation counters.
 
-Demo cases are made reproducible and meaningful rather than arbitrary: seeds are
-**ranked** by a cheap site-frame trial (goal reached, zero collisions, closest
-encounter of the requested kind) and then confirmed on the Robotarium, taking the
-first seed that completes safely. The shipped `figures/robotarium_demo.json`
-records the chosen seed, the minimum encounter distance, the site metrics, and
-the Robotarium validation for each case. Pass `--planner joint` to drive the robot
-with the joint planner instead of the fixed-radius baseline, and `--seeds N` to
-scan more candidates (the slower vehicles make a wider scan worthwhile).
+Demo cases are made reproducible and meaningful rather than arbitrary: the
+shipped figures use **pinned seeds** (10, 15, 2) that were confirmed to reach on
+both the site frame and the Robotarium with zero validation violations. For
+exploratory runs, `rank_seeds` scans a wider set and ranks candidates by a cheap
+site-frame trial (goal reached, zero collisions, closest encounter of the
+requested kind); `--seed` pins one seed and `--seeds N` scans more candidates
+(the slower vehicles make a wider scan worthwhile). The shipped
+`figures/robotarium_demo.json` records the seed, the minimum encounter distance,
+the site metrics, and the Robotarium validation for each case. Pass
+`--planner joint` to drive the robot with the joint planner instead of the
+fixed-radius baseline.
 
 ### Run on hardware
 

@@ -2,23 +2,26 @@
   {
     "case": "social_navigation",
     "description": "Robot crosses the site while agents work and travel.",
-    "seed": 11,
+    "seed": 10,
     "num_agents": 5,
     "arena": 3.0,
     "encounter_kind": "any",
-    "min_encounter": 0.5712067269056049,
+    "min_encounter": 0.43299606711053124,
     "site": {
       "reached": true,
-      "t": 42.5,
-      "travel_time": 42.0,
-      "intrusion_integral": 0.4002490683050894,
-      "freeze_time": 0.0,
-      "n_collision_steps": 0
+      "t": 225.0,
+      "travel_time": 224.0,
+      "intrusion_integral": 26.678218895708614,
+      "freeze_time": 0.5,
+      "n_collision_steps": 0,
+      "n_collision_events": 0,
+      "offroad_integral": 43.21214432004505,
+      "offroad_time": 141.5
     },
     "robotarium": {
       "reached": true,
-      "t": 40.689000000000846,
-      "steps": 1234,
+      "t": 42.83400000000093,
+      "steps": 1299,
       "validation": {
         "robots_too_close": 0,
         "robots_outside_boundaries": 0,
@@ -35,23 +38,26 @@
   {
     "case": "human_encounter",
     "description": "Robot passes close to a human worker (needs yielding).",
-    "seed": 4,
+    "seed": 15,
     "num_agents": 5,
     "arena": 3.0,
     "encounter_kind": "human",
-    "min_encounter": 0.3730704670567049,
+    "min_encounter": 0.4501908337023047,
     "site": {
       "reached": true,
-      "t": 46.0,
-      "travel_time": 45.5,
-      "intrusion_integral": 2.1083023579182774,
-      "freeze_time": 2.0,
-      "n_collision_steps": 0
+      "t": 126.5,
+      "travel_time": 125.5,
+      "intrusion_integral": 10.200436149986494,
+      "freeze_time": 0.5,
+      "n_collision_steps": 0,
+      "n_collision_events": 0,
+      "offroad_integral": 3.8437460389138822,
+      "offroad_time": 34.0
     },
     "robotarium": {
       "reached": true,
-      "t": 60.35700000000159,
-      "steps": 1830,
+      "t": 55.50600000000141,
+      "steps": 1683,
       "validation": {
         "robots_too_close": 0,
         "robots_outside_boundaries": 0,
@@ -68,23 +74,26 @@
   {
     "case": "vehicle_encounter",
     "description": "Robot encounters heavy machinery on a shared corridor.",
-    "seed": 10,
+    "seed": 2,
     "num_agents": 5,
     "arena": 3.0,
     "encounter_kind": "vehicle",
-    "min_encounter": 0.8299484424742457,
+    "min_encounter": 1.0549200479295837,
     "site": {
       "reached": true,
-      "t": 46.0,
-      "travel_time": 45.5,
-      "intrusion_integral": 0.8696158603336477,
+      "t": 131.0,
+      "travel_time": 130.0,
+      "intrusion_integral": 9.965997792799538,
       "freeze_time": 0.0,
-      "n_collision_steps": 0
+      "n_collision_steps": 0,
+      "n_collision_events": 0,
+      "offroad_integral": 11.35533980674109,
+      "offroad_time": 56.5
     },
     "robotarium": {
       "reached": true,
-      "t": 41.05200000000086,
-      "steps": 1245,
+      "t": 72.66600000000206,
+      "steps": 2203,
       "validation": {
         "robots_too_close": 0,
         "robots_outside_boundaries": 0,

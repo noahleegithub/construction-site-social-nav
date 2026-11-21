@@ -30,6 +30,10 @@ def main() -> None:
     parser.add_argument("--case", default=None, help="run a single demo case by name")
     parser.add_argument("--barrier", choices=["all", "robot", "none"], default="all")
     parser.add_argument("--max-steps", type=int, default=4000)
+    parser.add_argument(
+        "--animate-steps", type=int, default=600,
+        help="frames in the demo GIF (the encounter occurs early)",
+    )
     parser.add_argument("--no-animate", action="store_true")
     parser.add_argument("--json", type=Path, default=None)
     args = parser.parse_args()
@@ -45,6 +49,7 @@ def main() -> None:
         cases=cases,
         barrier_mode=args.barrier,
         max_steps=args.max_steps,
+        animate_steps=args.animate_steps,
         animate=not args.no_animate,
     )
     text = json.dumps(results, indent=2)

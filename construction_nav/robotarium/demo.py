@@ -121,20 +121,31 @@ def run_demo(
     out_dir: str | os.PathLike = "figures",
     barrier_mode: str = "all",
     max_steps: int = 4000,
+    animate_steps: int = 600,
     animate: bool = True,
     seed_attempts: int = 4,
     n_seeds: int = 8,
     exclude: set[int] | None = None,
     planner=None,
+    seed: int | None = None,
 ) -> dict:
     """Run one demo case: rank seeds, confirm on the Robotarium, then plot it."""
-    ranked = rank_seeds(
-        case.encounter, case.num_agents, n_seeds=n_seeds, exclude=exclude,
-        planner=planner,
-    )
-    if not ranked:  # every candidate seed was claimed by an earlier case
-        ranked = rank_seeds(case.encounter, case.num_agents, n_seeds=n_seeds,
-                            planner=planner)
+    if seed is not None:
+        # Pinned seed: skip the scan so the shipped site demos are reproducible
+        # even when the ranking heuristics change.
+        probe = robotarium_scene(seed=int(seed), num_agents=case.num_agents)
+        ranked = [
+            site_trial(probe, case.encounter, steps=max_steps, planner=planner)
+        ]
+        ranked[0]["seed"] = int(seed)
+    else:
+        ranked = rank_seeds(
+            case.encounter, case.num_agents, n_seeds=n_seeds, exclude=exclude,
+            planner=planner,
+        )
+        if not ranked:  # every candidate seed was claimed by an earlier case
+            ranked = rank_seeds(case.encounter, case.num_agents, n_seeds=n_seeds,
+                                planner=planner)
 
     scene = None
     robotarium = None
@@ -162,10 +173,13 @@ def run_demo(
     # trial from post-run agent positions.
     scene = robotarium_scene(seed=stats["seed"], num_agents=case.num_agents)
     planner = planner or FixedRadiusPlanner(use_oracle=False)
-    paths, summary = plot_trial(scene, out_dir, name=f"demo_{case.name}", planner=planner)
+    paths, summary = plot_trial(
+        scene, out_dir, name=f"demo_{case.name}", planner=planner, steps=4000
+    )
     if animate:
         paths += animate_trial(
-            scene, out_dir, name=f"demo_{case.name}", planner=planner, steps=4000,
+            scene, out_dir, name=f"demo_{case.name}", planner=planner,
+            steps=animate_steps, fps=10, dpi=90,
         )
 
     return {
@@ -191,6 +205,7 @@ def run_demo(
 def run_all(
     out_dir: str | os.PathLike = "figures",
     cases: list[DemoCase] | None = None,
+    seed: int | None = None,
     **kwargs,
 ) -> list[dict]:
     """Run every demo case, giving each a distinct seed where possible."""
@@ -198,7 +213,9 @@ def run_all(
     results: list[dict] = []
     used: set[int] = set()
     for case in cases:
-        result = run_demo(case, out_dir=out_dir, exclude=used, **kwargs)
+        result = run_demo(
+            case, out_dir=out_dir, exclude=used, seed=seed, **kwargs
+        )
         results.append(result)
         used.add(result["seed"])
     return results

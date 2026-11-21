@@ -80,6 +80,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rob.add_argument("--case", default=None, help="specific demo case name")
     p_rob.add_argument("--agents", type=int, default=5, help="agents in the miniature site")
     p_rob.add_argument("--seeds", type=int, default=8, help="seeds scanned per case")
+    p_rob.add_argument(
+        "--seed", type=int, default=None,
+        help="pin one scene seed instead of scanning",
+    )
     p_rob.add_argument("--max-steps", type=int, default=4000)
     p_rob.add_argument("--barrier", choices=["all", "robot", "none"], default="all")
     p_rob.add_argument("--planner", choices=["orca", "fixed-radius", "joint"],
@@ -160,7 +164,8 @@ def cmd_robotarium(args) -> int:
     cases = [dataclasses.replace(c, num_agents=args.agents) for c in cases]
     results = run_all(out_dir=args.out_dir, cases=cases, barrier_mode=args.barrier,
                       max_steps=args.max_steps, animate=not args.no_animate,
-                      n_seeds=args.seeds, planner=_make_planner(args.planner))
+                      n_seeds=args.seeds, planner=_make_planner(args.planner),
+                      seed=args.seed)
     print(json.dumps(results, indent=2))
     if args.json:
         args.json.write_text(json.dumps(results, indent=2))

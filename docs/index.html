@@ -527,7 +527,7 @@
       <div class="container is-max-desktop content">
         <h2 class="title is-3">On the Robotarium</h2>
         <p>Worksite layouts map directly into the Robotarium arena under a uniform scale factor, instantiating the robot and all <em>M</em> background agents as Robotarium unicycle robots controlled by the shared route-following and ORCA controllers. Two documented approximations reconcile the site formulation with the platform: first, because the Robotarium simulates only unicycles, vehicles are represented by their curvature-equivalent instantaneous turn rates; second, because its robots are approximately 0.11 m in diameter and cannot shrink, a miniature site (arena approximately 3 m) is used, flooring each agent's collision radius at the robot diameter while safety radii preserve the reference <code>D_C / D_S</code> ratio.</p>
-<p>A unicycle barrier certificate is applied, and the simulator's native <code>debug()</code> validation counters are reported alongside site-frame metrics. Benchmark demonstration seeds are ranked on a cheap site-frame trial requiring the goal to be reached with zero collisions and a close encounter of the requested kind. The first surviving candidate is then confirmed on the Robotarium; all three shipped demonstrations successfully reach the goal with zero <code>robots_too_close</code>, zero <code>out-of-boundary</code>, and zero <code>actuator-limit</code> violations.</p>
+<p>A unicycle barrier certificate is applied, and the simulator's native <code>debug()</code> validation counters are reported alongside site-frame metrics. The shipped demonstrations use pinned seeds (10, 15, 2) confirmed to reach on both the site-frame trial and the Robotarium; <code>--seed</code> pins one seed and <code>--seeds N</code> scans alternatives. All three shipped demonstrations reach the goal with zero <code>robots_too_close</code>, zero <code>out-of-boundary</code>, and zero <code>actuator-limit</code> violations.</p>
       </div>
 
       <div class="hero-body">
@@ -536,19 +536,19 @@
             <div class="item">
               <img src="static/images/demo_social_navigation.gif" alt="Animation of the robot crossing the site while agents work and travel." loading="lazy">
               <h2 class="subtitle has-text-centered">
-                Crossing the site while agents work and travel — minimum encounter 0.57 m.
+                Crossing the site while agents work and travel — minimum encounter 0.43 m.
               </h2>
             </div>
             <div class="item">
               <img src="static/images/demo_human_encounter.gif" alt="Animation of the robot passing a worker who must yield." loading="lazy">
               <h2 class="subtitle has-text-centered">
-                Passing a worker who must yield — minimum encounter 0.37 m.
+                Passing a worker who must yield — minimum encounter 0.45 m.
               </h2>
             </div>
             <div class="item">
               <img src="static/images/demo_vehicle_encounter.gif" alt="Animation of the robot meeting a site vehicle that will not yield." loading="lazy">
               <h2 class="subtitle has-text-centered">
-                Meeting a site vehicle that will not yield — minimum encounter 0.83 m.
+                Meeting a site vehicle that will not yield — minimum encounter 1.05 m.
               </h2>
             </div>
           </div>
