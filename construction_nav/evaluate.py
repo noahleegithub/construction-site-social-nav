@@ -24,6 +24,15 @@ from construction_nav.env import ConstructionEnv, generate_scene
 DEFAULT_HORIZONS = (1, 2, 4, 8, 16)
 
 
+def _seed_torch(seed: int) -> None:
+    """Make stochastic predictors reproducible for a scene (torch is optional)."""
+    try:
+        import torch
+    except ImportError:  # pragma: no cover - torch is optional
+        return
+    torch.manual_seed(int(seed))
+
+
 @dataclass
 class PredictorScore:
     """Per-horizon ADE / FDE (metres) plus bookkeeping."""
@@ -61,6 +70,7 @@ def evaluate_predictor(
 
     for seed in seeds:
         scene = generate_scene(seed=int(seed), num_agents=num_agents, arena=arena)
+        _seed_torch(int(seed))
         env = ConstructionEnv(scene)
         outputs = []
         for i in range(steps):
@@ -134,4 +144,106 @@ def scores_to_json(results: dict[str, PredictorScore], num_agents: int | None = 
             }
             for name, s in results.items()
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Manoeuvre-stratified diagnostics
+# ---------------------------------------------------------------------------
+
+SUBSETS = ("all", "straight", "turn", "static", "start", "stop", "interaction")
+
+
+def stratified_errors(
+    predictor,
+    seeds,
+    horizons=(4, 8, 16),
+    num_agents: int = C.DEFAULT_AGENTS,
+    arena: float = C.ARENA_SIZE,
+    steps: int = 90,
+    stride: int = 2,
+    interaction_radius: float = 1.5,
+) -> dict[str, dict[int, tuple[float, int]]]:
+    """Mean ADE per manoeuvre subset, at several horizons.
+
+    Subsets are defined from the *observed* state and the ground-truth future:
+    ``straight``/``turn`` require a moving agent, ``static`` is stationary,
+    ``start`` is stationary now but moving within the horizon, ``stop`` is moving
+    now but nearly stationary at the horizon, and ``interaction`` means another
+    agent is within ``interaction_radius`` at prediction time.
+
+    Returns ``{subset: {horizon: (mean_ade, n_agent_frames)}}``.
+    """
+    horizons = tuple(sorted(set(horizons)))
+    sums = {name: {h: [0.0, 0] for h in horizons} for name in SUBSETS}
+
+    for seed in seeds:
+        scene = generate_scene(seed=int(seed), num_agents=num_agents, arena=arena)
+        _seed_torch(int(seed))
+        env = ConstructionEnv(scene)
+        frames = []
+        for i in range(steps):
+            if i % stride == 0:
+                frames.append((i, predictor.predict(env.observe())))
+            env.step()
+
+        traj = np.array(env.agent_trajectories, dtype=float)
+        n_frames = traj.shape[1]
+        for i, out in frames:
+            h0 = max(0, i - C.HISTORY_STEPS + 1)
+            history = traj[:, h0 : i + 1]
+            p0 = history[:, -1]
+            if history.shape[1] >= 2:
+                velocity = (history[:, -1] - history[:, -2]) / C.DT
+            else:
+                velocity = np.zeros_like(p0)
+            speed = np.linalg.norm(velocity, axis=1)
+            pairwise = np.linalg.norm(p0[:, None] - p0[None, :], axis=-1)
+            np.fill_diagonal(pairwise, np.inf)
+            nearest = pairwise.min(axis=1)
+
+            for h in horizons:
+                if i + 1 + h > n_frames:
+                    continue
+                gt = traj[:, i + 1 : i + 1 + h]
+                if out.samples is not None:
+                    error = np.linalg.norm(
+                        out.samples[:, :, :h] - gt[:, None], axis=-1
+                    ).min(axis=1).mean(axis=1)
+                else:
+                    error = np.linalg.norm(
+                        out.mean[:, :h] - gt, axis=-1
+                    ).mean(axis=1)
+
+                end_disp = np.linalg.norm(gt[:, -1] - p0, axis=1)
+                delta = gt[:, -1] - p0
+                denom = np.maximum(np.linalg.norm(delta, axis=1) * speed, 1e-9)
+                cos_angle = np.sum(delta * velocity, axis=1) / denom
+                turn = (speed > 0.05) & (cos_angle < np.cos(np.deg2rad(20.0)))
+
+                masks = {
+                    "all": np.ones_like(speed, dtype=bool),
+                    "straight": (speed > 0.05) & ~turn,
+                    "turn": turn,
+                    "static": speed < 0.05,
+                    "start": (speed < 0.05) & (end_disp > 0.2),
+                    "stop": (speed > 0.2) & (end_disp < 0.2),
+                    "interaction": nearest < interaction_radius,
+                }
+                for name, mask in masks.items():
+                    if mask.any():
+                        sums[name][h][0] += float(error[mask].sum())
+                        sums[name][h][1] += int(mask.sum())
+
+    return {
+        name: {
+            h: (
+                sums[name][h][0] / sums[name][h][1]
+                if sums[name][h][1]
+                else float("nan"),
+                sums[name][h][1],
+            )
+            for h in horizons
+        }
+        for name in SUBSETS
     }

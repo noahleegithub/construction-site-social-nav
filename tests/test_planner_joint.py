@@ -97,6 +97,19 @@ def test_joint_planner_brakes_when_all_manoeuvres_are_unsafe():
     assert v < env.layout.robot_speed
 
 
+def test_joint_planner_has_escape_manoeuvres():
+    env = ConstructionEnv(generate_scene(seed=0, num_agents=5))
+    planner = JointPlanner(oracle=True)
+    # Put an agent inside the robot's safety radius, as in the seed-102 case.
+    agent = env.scene.agents[0]
+    agent.pos = env.robot.pos + np.array([agent.D_S * 0.5, 0.0])
+    candidates = planner._manoeuvres(env)
+    assert any(
+        abs(c.command[0]) < 1e-9 and abs(c.command[1]) > 0.0 for c in candidates
+    )
+    assert any(c.command[0] > 0.0 and abs(c.command[1]) > 0.1 for c in candidates)
+
+
 # ---------------------------------------------------------------------------
 # Trial harness
 # ---------------------------------------------------------------------------

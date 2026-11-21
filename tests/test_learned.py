@@ -103,6 +103,22 @@ def test_evaluate_constant_velocity_returns_finite_scores():
     assert score.ade[8] > score.ade[2]
 
 
+def test_stratified_errors_cover_subsets():
+    from construction_nav.evaluate import SUBSETS, stratified_errors
+
+    result = stratified_errors(
+        ConstantVelocityPredictor(horizon=8),
+        seeds=range(1),
+        horizons=(4,),
+        num_agents=5,
+        steps=30,
+        stride=5,
+    )
+    assert set(result) == set(SUBSETS)
+    assert result["all"][4][1] > 0
+    assert np.isfinite(result["all"][4][0])
+
+
 # ---------------------------------------------------------------------------
 # Learned predictors (require torch)
 # ---------------------------------------------------------------------------
@@ -128,7 +144,8 @@ def test_diffusion_train_and_predict(tiny_data):
     assert history["train"][-1] < history["train"][0]
 
     predictor = DiffusionPredictor(
-        model, diffusion_steps=schedule.n_steps, n_samples=4, sample_steps=5
+        model, diffusion_steps=schedule.n_steps, n_samples=4, sample_steps=5,
+        target_scale=schedule.target_scale,
     )
     env = ConstructionEnv(generate_scene(seed=99, num_agents=5))
     out = predictor.predict(env.observe())
@@ -150,7 +167,7 @@ def test_trajectron_train_and_predict(tiny_data):
 
     train, val = tiny_data
     model, history = train_trajectron(
-        train, val, epochs=2, batch_size=32, n_modes=4, log=lambda *a: None
+        train, val, epochs=8, batch_size=32, n_modes=4, log=lambda *a: None
     )
     assert history["train"][-1] < history["train"][0]
 
@@ -180,13 +197,15 @@ def test_diffusion_predictor_save_load(tiny_data, tmp_path):
         train, val, epochs=1, batch_size=32, log=lambda *a: None
     )
     predictor = DiffusionPredictor(
-        model, diffusion_steps=schedule.n_steps, n_samples=3, sample_steps=4
+        model, diffusion_steps=schedule.n_steps, n_samples=3, sample_steps=4,
+        target_scale=schedule.target_scale,
     )
     path = save_predictor(tmp_path / "d.pt", predictor)
     loaded = load_predictor(path)
     assert loaded.horizon == predictor.horizon
     assert loaded.n_samples == predictor.n_samples
     assert loaded.schedule.n_steps == predictor.schedule.n_steps
+    assert loaded.target_scale == pytest.approx(predictor.target_scale)
 
 
 def test_cv_prior_is_linear_extrapolation():

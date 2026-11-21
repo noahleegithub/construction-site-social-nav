@@ -78,8 +78,10 @@ def plot_training_curves(
         if hist.get("val"):
             ax.plot(hist["val"], color=c, linestyle="--", label=f"{name} (val)")
     ax.set_xlabel("epoch")
-    ax.set_ylabel("loss")
-    ax.set_yscale("log")
+    ax.set_ylabel("loss  (MSE for diffusion, NLL + KL for Trajectron++)")
+    # NLL can be negative, so a log axis would silently drop the useful part of
+    # the Trajectron++ curve; symlog shows both signs.
+    ax.set_yscale("symlog", linthresh=0.1)
     ax.set_title("Training curves")
     ax.grid(alpha=0.3, which="both")
     ax.legend(fontsize=8)
@@ -89,12 +91,16 @@ def plot_training_curves(
 #: Compact axis labels for the planner names. Keyed by the full display name so
 #: the figures stay readable without changing what the tables report.
 SHORT_NAMES = {
-    "Path following": "path\nfollowing",
+    "Path following": "path following",
     "ORCA": "ORCA",
-    "ORCA + Constant Velocity forecasting": "ORCA +\nvelocity\nforecast",
+    "ORCA + Constant Velocity forecasting": "ORCA + CV",
     "fixed-radius avoidance + perfect trajectory forecasting":
-        "fixed-radius\n+ oracle",
-    "MPC + perfect trajectory forecasting": "MPC\n+ oracle",
+        "fixed-radius + oracle",
+    "MPC + perfect trajectory forecasting": "MPC + oracle",
+    "joint planner (constant velocity)": "joint CV",
+    "joint planner (diffusion)": "joint diffusion",
+    "joint planner (trajectron++ (reduced))": "joint Trajectron++",
+    "joint planner (diffusion + safety diffusion)": "joint diffusion + safety",
 }
 
 
@@ -128,15 +134,18 @@ def plot_planner_comparison(
             [getattr(reports[n], "mean_offroad_time", 0.0) for n in order],
         ),
     ]
-    fig, axes = plt.subplots(3, 2, figsize=(12, 10.0))
-    # Axis labels are the compact forms; the full names are in the README table.
+    fig, axes = plt.subplots(3, 2, figsize=(12.5, 10.5))
+    # Horizontal bars keep nine planner labels readable; full names are in the
+    # README table.
     short = [_short_label(n) for n in order]
+    positions = range(len(order))
     for ax, (title, values) in zip(axes.ravel(), panels):
-        ax.bar(range(len(order)), values, color=colors)
+        ax.barh(positions, values, color=colors)
         ax.set_title(title)
-        ax.set_xticks(range(len(order)))
-        ax.set_xticklabels(short, fontsize=8.5, rotation=0, linespacing=1.25)
-        ax.grid(alpha=0.3, axis="y")
+        ax.set_yticks(list(positions))
+        ax.set_yticklabels(short, fontsize=8.5)
+        ax.invert_yaxis()
+        ax.grid(alpha=0.3, axis="x")
     mean_success = float(np.mean([reports[n].success_rate for n in order]))
     n_trials = len(next(iter(reports.values())).trials)
     fig.suptitle(

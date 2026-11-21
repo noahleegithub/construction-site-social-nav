@@ -8,8 +8,23 @@ the 60 m reference site and the miniature Robotarium site.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
+
+
+def warmup_cosine_lambda(epochs: int, warmup_frac: float = 0.05):
+    """Linear warm-up followed by cosine decay, as a ``LambdaLR`` callable."""
+    warmup = max(1, int(round(epochs * warmup_frac)))
+
+    def fn(epoch: int) -> float:
+        if epoch < warmup:
+            return float(epoch + 1) / float(warmup)
+        progress = (epoch - warmup) / float(max(epochs - warmup, 1))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return fn
 
 
 class MapEncoder(nn.Module):

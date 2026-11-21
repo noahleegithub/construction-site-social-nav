@@ -33,7 +33,12 @@ from construction_nav.data.dataset import make_loader
 from construction_nav.env import Observation
 from construction_nav.predict.base import Predictor, PredictorOutput
 from construction_nav.predict.encode import obs_tensors
-from construction_nav.predict.nets import EntityEncoder, JointMixer, TimestepEmbedding
+from construction_nav.predict.nets import (
+    EntityEncoder,
+    JointMixer,
+    TimestepEmbedding,
+    warmup_cosine_lambda,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +60,9 @@ class JointDenoiser(torch.nn.Module):
     ) -> None:
         super().__init__()
         self.horizon = horizon
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_layers = n_layers
         self.encoder = EntityEncoder(d_model, n_kinds, n_states)
         self.future_proj = torch.nn.Linear(horizon * 2, d_model)
         self.step_emb = TimestepEmbedding(d_model)
@@ -89,14 +97,17 @@ class DiffusionSchedule:
     training distribution and the model unable to denoise.
 
     The model diffuses the *residual over a constant-velocity prior* (rather than
-    the raw displacement). The prior is exactly the CV baseline, so the model
-    never does worse than CV at short horizons and spends its capacity modelling
-    the interaction-driven corrections that make the forecast multimodal.
+    the raw displacement). ``target_scale`` standardises that residual to O(1),
+    which is the usual trajectory normalisation for diffusion: arena-normalised
+    residuals have a standard deviation of only ~0.03, so without it the model
+    would have to recover a signal that is a few percent of the noise.
     """
 
     n_steps: int = 100
     dt: float = 0.5
     s: float = 0.008
+    #: Standard deviation used to normalise the diffusion target.
+    target_scale: float = 1.0
 
     def __post_init__(self) -> None:
         import math
@@ -169,6 +180,7 @@ def ddim_sample_conditioned(
     safety_margin: float = 0.0,
     project_safety: bool = True,
     map_patch: torch.Tensor | None = None,
+    target_scale: float = 1.0,
 ) -> torch.Tensor:
     """Sample agent futures conditioned on a fixed robot plan (inpainting).
 
@@ -203,8 +215,8 @@ def ddim_sample_conditioned(
         x0 = model(
             x, hist_k, kind_k, state_k, tb.float() / schedule.n_steps, map_k
         )
-        x0 = x0.clamp(-2.0, 3.0).reshape(n_samples, n, horizon, 2)
-        absolute = x0 + cv + pos0[:, :, None, :]         # (K, N, H, 2)
+        x0 = x0.clamp(-10.0, 10.0).reshape(n_samples, n, horizon, 2)
+        absolute = x0 * target_scale + cv + pos0[:, :, None, :]  # (K, N, H, 2)
 
         # Pin the robot row to the plan and (optionally) project it to safety.
         robot_row = plan.clone()
@@ -214,7 +226,9 @@ def ddim_sample_conditioned(
             )
         absolute = absolute.clone()
         absolute[:, robot_idx] = robot_row
-        x0 = (absolute - cv - pos0[:, :, None, :]).reshape(n_samples, n, horizon * 2)
+        x0 = (
+            (absolute - cv - pos0[:, :, None, :]) / target_scale
+        ).reshape(n_samples, n, horizon * 2)
 
         if i < len(steps) - 1:
             ab_prev = schedule.alpha_bar[int(steps[i + 1])]
@@ -223,7 +237,11 @@ def ddim_sample_conditioned(
         else:
             x = x0
 
-    return x.reshape(n_samples, n, horizon, 2) + cv + pos0[:, :, None, :]
+    return (
+        x.reshape(n_samples, n, horizon, 2) * target_scale
+        + cv
+        + pos0[:, :, None, :]
+    )
 
 
 @torch.no_grad()
@@ -236,6 +254,7 @@ def ddim_sample(
     n_samples: int,
     n_steps: int = 10,
     map_patch: torch.Tensor | None = None,
+    target_scale: float = 1.0,
 ) -> torch.Tensor:
     """Deterministic DDIM sampling; returns absolute ``(B, K, N, H, 2)``."""
     b, n = hist.shape[:2]
@@ -251,10 +270,11 @@ def ddim_sample(
     for i, t in enumerate(steps):
         t_batch = torch.full((b * n_samples,), int(t), device=hist.device)
         ab = schedule.alpha_bar[int(t)]
-        # The denoiser predicts x0 directly (stable for small models / few steps).
+        # The denoiser predicts the standardised x0 directly (stable for small
+        # models / few steps); the scale is undone below.
         x0 = model(
             x, hist, kind, state, t_batch.float() / schedule.n_steps, map_patch
-        ).clamp(-2.0, 3.0)
+        ).clamp(-10.0, 10.0)
         if i < len(steps) - 1:
             ab_prev = schedule.alpha_bar[int(steps[i + 1])]
             eps = (x - ab.sqrt() * x0) / (1.0 - ab).sqrt()
@@ -262,8 +282,8 @@ def ddim_sample(
         else:
             x = x0
 
-    # residual -> absolute: add the CV prior and the anchor position back.
-    x = x.reshape(b * n_samples, n, horizon, 2)
+    # standardised residual -> metres: undo the scale, add prior and anchor.
+    x = x.reshape(b * n_samples, n, horizon, 2) * target_scale
     x = x + cv_prior(hist, horizon, schedule.dt) + hist[:, :, -1, :][:, :, None, :]
     return x.reshape(b, n_samples, n, horizon, 2)
 
@@ -291,15 +311,20 @@ def eval_diffusion_loss(
     batch_size: int = 128,
     seed: int = 0,
     device: str = "cpu",
+    target_scale: float | None = None,
 ) -> float:
     model.eval()
+    scale = schedule.target_scale if target_scale is None else float(target_scale)
     loader = make_loader(data, batch_size=batch_size, shuffle=False, seed=seed)
+    generator = torch.Generator(device=device).manual_seed(seed)
     total, count = 0.0, 0
     for batch in loader:
         hist, kind, state, future, map_patch = _batch(batch, device)
-        x0 = _flatten_future(residual_target(future, hist, schedule.dt))
-        noise = torch.randn_like(x0)
-        t = torch.randint(0, schedule.n_steps, (x0.shape[0],), device=x0.device)
+        x0 = _flatten_future(residual_target(future, hist, schedule.dt)) / scale
+        noise = torch.randn(x0.shape, generator=generator, device=device, dtype=x0.dtype)
+        t = torch.randint(
+            0, schedule.n_steps, (x0.shape[0],), generator=generator, device=device
+        )
         xt = schedule.q_sample(x0, t, noise)
         pred = model(
             xt, hist, kind, state, t.float() / schedule.n_steps, map_patch
@@ -307,6 +332,14 @@ def eval_diffusion_loss(
         total += float(F.mse_loss(pred, x0)) * x0.shape[0]
         count += x0.shape[0]
     return total / max(count, 1)
+
+
+def _residual_scale(data: Dataset, dt: float) -> float:
+    """Standard deviation of the CV residual over the training set."""
+    hist = torch.as_tensor(data.hist, dtype=torch.float32)
+    future = torch.as_tensor(data.future, dtype=torch.float32)
+    residual = residual_target(future, hist, dt)
+    return float(residual.std().clamp_min(1e-3))
 
 
 def train_diffusion(
@@ -318,22 +351,46 @@ def train_diffusion(
     diffusion_steps: int = 100,
     seed: int = 0,
     device: str = "cpu",
+    d_model: int = 128,
+    n_heads: int = 4,
+    n_layers: int = 2,
+    patience: int = 20,
+    warmup_frac: float = 0.05,
+    target_scale: float | None = None,
     log=print,
 ) -> tuple[JointDenoiser, dict, DiffusionSchedule]:
-    """Train the denoiser with the x0-prediction objective (L2 on the CV residual)."""
+    """Train the denoiser with the x0-prediction objective (L2 on the CV residual).
+
+    The residual is standardised to O(1) (``schedule.target_scale``) before
+    diffusion, matching the usual trajectory normalisation used by the paper.
+    """
     torch.manual_seed(seed)
-    model = JointDenoiser(horizon=data.horizon).to(device)
-    schedule = DiffusionSchedule(n_steps=diffusion_steps, dt=data.dt)
+    model = JointDenoiser(
+        horizon=data.horizon,
+        d_model=d_model,
+        n_heads=n_heads,
+        n_layers=n_layers,
+    ).to(device)
+    scale = _residual_scale(data, data.dt) if target_scale is None else float(target_scale)
+    schedule = DiffusionSchedule(
+        n_steps=diffusion_steps, dt=data.dt, target_scale=scale
+    )
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        opt, warmup_cosine_lambda(epochs, warmup_frac)
+    )
     loader = make_loader(data, batch_size=batch_size, shuffle=True, seed=seed)
 
     history: dict[str, list[float]] = {"train": [], "val": []}
+    best_val = float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
+    stale = 0
     for epoch in range(1, epochs + 1):
         model.train()
         total, count = 0.0, 0
         for batch in loader:
             hist, kind, state, future, map_patch = _batch(batch, device)
-            x0 = _flatten_future(residual_target(future, hist, schedule.dt))
+            x0 = _flatten_future(residual_target(future, hist, schedule.dt)) / scale
             noise = torch.randn_like(x0)
             t = torch.randint(0, diffusion_steps, (x0.shape[0],), device=x0.device)
             xt = schedule.q_sample(x0, t, noise)
@@ -345,18 +402,39 @@ def train_diffusion(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            total += float(loss) * x0.shape[0]
+            total += float(loss.detach()) * x0.shape[0]
             count += x0.shape[0]
         history["train"].append(total / max(count, 1))
         if val_data is not None:
-            history["val"].append(
-                eval_diffusion_loss(model, schedule, val_data, device=device)
+            value = eval_diffusion_loss(
+                model, schedule, val_data, device=device, target_scale=scale
             )
+            history["val"].append(value)
+            if value < best_val - 1e-6:
+                best_val = value
+                best_state = {
+                    key: tensor.detach().clone()
+                    for key, tensor in model.state_dict().items()
+                }
+                stale = 0
+            else:
+                stale += 1
         if epoch == 1 or epoch % max(epochs // 8, 1) == 0 or epoch == epochs:
-            msg = f"epoch {epoch:3d}  train {history['train'][-1]:.4f}"
+            msg = (
+                f"epoch {epoch:3d}  train {history['train'][-1]:.4f}  "
+                f"lr {opt.param_groups[0]['lr']:.2e}"
+            )
             if history["val"]:
                 msg += f"  val {history['val'][-1]:.4f}"
             log(msg)
+        if val_data is not None and patience and stale >= patience:
+            log(f"early stop at epoch {epoch} (best val {best_val:.4f})")
+            break
+        scheduler.step()
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    log(f"diffusion target scale: {scale:.4f}")
     return model, history, schedule
 
 
@@ -378,11 +456,15 @@ class DiffusionPredictor(Predictor):
         sample_steps: int = 20,
         dt: float = 0.5,
         device: str = "cpu",
+        target_scale: float = 1.0,
     ) -> None:
         super().__init__(horizon=model.horizon, dt=dt)
         self.device = device
         self.model = model.to(device).eval()
-        self.schedule = DiffusionSchedule(n_steps=diffusion_steps, dt=dt)
+        self.target_scale = float(target_scale)
+        self.schedule = DiffusionSchedule(
+            n_steps=diffusion_steps, dt=dt, target_scale=self.target_scale
+        )
         self.n_samples = n_samples
         self.sample_steps = sample_steps
 
@@ -422,6 +504,7 @@ class DiffusionPredictor(Predictor):
             samples = ddim_sample(
                 self.model, self.schedule, hist, kind, state,
                 n_samples=n_samples, n_steps=n_steps, map_patch=map_patch,
+                target_scale=self.target_scale,
             )[0]
         else:
             if robot_plan is None or ds_agents is None:
@@ -436,6 +519,7 @@ class DiffusionPredictor(Predictor):
                 self.model, self.schedule, hist, kind, state, plan, ds,
                 n_samples=n_samples, n_steps=n_steps,
                 safety_margin=safety_margin / arena, map_patch=map_patch,
+                target_scale=self.target_scale,
             )  # already (K, N, H, 2)
         return samples.cpu().numpy() * arena
 
@@ -445,7 +529,7 @@ class DiffusionPredictor(Predictor):
         samples = ddim_sample(
             self.model, self.schedule, hist, kind, state,
             n_samples=self.n_samples, n_steps=self.sample_steps,
-            map_patch=map_patch,
+            map_patch=map_patch, target_scale=self.target_scale,
         )[0]                                   # (K, N, H, 2) normalised
         samples = samples.cpu().numpy() * float(obs.arena)
 
@@ -471,6 +555,10 @@ def save_predictor(path: str | Path, predictor: DiffusionPredictor) -> Path:
             "dt": predictor.schedule.dt,
             "n_samples": predictor.n_samples,
             "sample_steps": predictor.sample_steps,
+            "target_scale": predictor.target_scale,
+            "d_model": predictor.model.d_model,
+            "n_heads": predictor.model.n_heads,
+            "n_layers": predictor.model.n_layers,
         },
         path,
     )
@@ -480,7 +568,12 @@ def save_predictor(path: str | Path, predictor: DiffusionPredictor) -> Path:
 def load_predictor(path: str | Path, device: str = "cpu") -> DiffusionPredictor:
     """Load a predictor written by :func:`save_predictor`."""
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
-    model = JointDenoiser(horizon=int(ckpt["horizon"]))
+    model = JointDenoiser(
+        horizon=int(ckpt["horizon"]),
+        d_model=int(ckpt.get("d_model", 64)),
+        n_heads=int(ckpt.get("n_heads", 4)),
+        n_layers=int(ckpt.get("n_layers", 1)),
+    )
     model.load_state_dict(ckpt["state_dict"])
     return DiffusionPredictor(
         model,
@@ -489,4 +582,5 @@ def load_predictor(path: str | Path, device: str = "cpu") -> DiffusionPredictor:
         sample_steps=int(ckpt["sample_steps"]),
         dt=float(ckpt.get("dt", 0.5)),
         device=device,
+        target_scale=float(ckpt.get("target_scale", 1.0)),
     )

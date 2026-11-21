@@ -69,15 +69,18 @@ def _predictors(agents: int, checkpoints: Path, args, retrain: bool, log=print):
         d_model, _hist, schedule = train_diffusion(
             train, val, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
             diffusion_steps=args.diffusion_steps, seed=args.seed,
+            d_model=args.d_model, n_layers=args.layers, patience=args.patience,
         )
         diffusion = DiffusionPredictor(
             d_model, diffusion_steps=schedule.n_steps, n_samples=args.modes,
             sample_steps=args.sample_steps, dt=train.dt,
+            target_scale=schedule.target_scale,
         )
         save_diffusion(diffusion_ckpt, diffusion)
         t_model, _th = train_trajectron(
             train, val, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
-            n_modes=args.modes, seed=args.seed,
+            n_modes=args.trajectron_modes, seed=args.seed,
+            d_model=args.d_model, n_layers=args.layers, patience=args.patience,
         )
         trajectron = TrajectronPredictor(t_model)
         save_trajectron(trajectron_ckpt, trajectron)
@@ -105,7 +108,11 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--layers", type=int, default=2)
+    parser.add_argument("--patience", type=int, default=20)
     parser.add_argument("--modes", type=int, default=6)
+    parser.add_argument("--trajectron-modes", type=int, default=20)
     parser.add_argument("--diffusion-steps", type=int, default=100)
     parser.add_argument("--sample-steps", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)

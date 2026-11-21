@@ -35,7 +35,14 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--modes", type=int, default=6, help="K for both models")
+    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--layers", type=int, default=2)
+    parser.add_argument("--patience", type=int, default=20)
+    parser.add_argument("--modes", type=int, default=6, help="K for the diffusion model")
+    parser.add_argument(
+        "--trajectron-modes", type=int, default=20,
+        help="K for Trajectron++ (the paper evaluates best-of-20)",
+    )
     parser.add_argument("--diffusion-steps", type=int, default=100)
     parser.add_argument("--sample-steps", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)
@@ -69,10 +76,12 @@ def main() -> None:
     d_model, d_hist, schedule = train_diffusion(
         train, val, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
         diffusion_steps=args.diffusion_steps, seed=args.seed,
+        d_model=args.d_model, n_layers=args.layers, patience=args.patience,
     )
     diffusion = DiffusionPredictor(
         d_model, diffusion_steps=schedule.n_steps, n_samples=args.modes,
         sample_steps=args.sample_steps, dt=train.dt,
+        target_scale=schedule.target_scale,
     )
     ckpt = save_diffusion(args.checkpoint_dir / "diffusion.pt", diffusion)
     print(f"saved {ckpt}")
@@ -80,7 +89,8 @@ def main() -> None:
     print("\ntraining reduced Trajectron++...")
     t_model, t_hist = train_trajectron(
         train, val, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
-        n_modes=args.modes, seed=args.seed,
+        n_modes=args.trajectron_modes, seed=args.seed,
+        d_model=args.d_model, n_layers=args.layers, patience=args.patience,
     )
     trajectron = TrajectronPredictor(t_model)
     ckpt = save_trajectron(args.checkpoint_dir / "trajectron.pt", trajectron)
@@ -98,6 +108,9 @@ def main() -> None:
         "epochs": args.epochs,
         "train_windows": len(train),
         "val_windows": len(val),
+        "target_scale": schedule.target_scale,
+        "trajectron_modes": args.trajectron_modes,
+        "trajectron_target_scale": t_model.target_scale,
         "diffusion": {"train": d_hist["train"], "val": d_hist["val"]},
         "trajectron": {"train": t_hist["train"], "val": t_hist["val"]},
     }

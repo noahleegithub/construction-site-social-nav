@@ -45,6 +45,18 @@ class TrialResult:
         return self.n_collision_events > 0
 
 
+def _seed_torch(seed: int) -> None:
+    """Make the stochastic diffusion sampler reproducible for a trial.
+
+    Imported lazily so the core trial harness still runs without PyTorch.
+    """
+    try:
+        import torch
+    except ImportError:  # pragma: no cover - torch is optional
+        return
+    torch.manual_seed(int(seed))
+
+
 def run_trial(
     planner,
     seed: int,
@@ -62,6 +74,7 @@ def run_trial(
     the no-avoidance floor of the comparison.
     """
     scene = generate_scene(seed=seed, num_agents=num_agents, arena=arena)
+    _seed_torch(int(seed))
     env = ConstructionEnv(scene)
     reached = False
     for _ in range(max_steps):

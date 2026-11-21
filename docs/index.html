@@ -198,7 +198,7 @@
             <h2 class="title is-3">Abstract</h2>
             <div class="content has-text-justified">
               <p>Construction sites bring people and heavy vehicles into shared working spaces under starkly asymmetric physical constraints and operational obligations. Standard social navigation approaches treat all nearby agents as interchangeable pedestrians, but on a site, treating every entity symmetrically fails to distinguish between courteous avoidance and true safety. This project introduces a closed-loop simulation environment and a joint trajectory-prediction and social-navigation stack for one robot operating among 5 to 19 heterogeneous agents. Humans follow unicycle dynamics with limited visual fields, while site vehicles follow constrained bicycle kinematics and hold their path. Agent movement couples route tracking with optimal reciprocal collision avoidance, encoding operational priority directly into velocity-space responsibility splits.</p>
-<p>Controlled evaluation demonstrates that running reciprocal collision avoidance as an ordinary peer resolves most interference, reducing contact events from 11 to 1. Incorporating trajectory forecasts does not eliminate the residual contacts, which arise when workers enter the robot's space from outside their own field of view, but it buys operating margin: intrusion into human safety zones falls. The same code drives the Robotarium miniature arena under a single uniform scale, and the shipped demos reach their goals with zero proximity, boundary and actuator-limit violations.</p>
+<p>Controlled evaluation demonstrates that running reciprocal collision avoidance as an ordinary peer resolves most interference, reducing contact events from 11 to 1. A learned joint diffusion planner matches the perfect-knowledge MPC reference on cost and intrusion (106.97 vs 107.04; 5.13 vs 4.97) with two one-step contacts in sixteen trials, and cuts the intrusion integral from 7.99 under peer-level ORCA to 5.13. The remaining contacts arise when a worker enters the robot's space from outside their own field of view. The same code drives the Robotarium miniature arena under a single uniform scale, and the shipped demos reach their goals with zero proximity, boundary and actuator-limit violations.</p>
             </div>
           </div>
         </div>
@@ -241,21 +241,21 @@
               </h2>
             </div>
             <div class="item">
-              <img src="static/images/planner_comparison.png" alt="Bar charts comparing contact events, cost, intrusion and travel time across five planners." loading="lazy">
+              <img src="static/images/planner_comparison.png" alt="Bar charts comparing contact events, cost, intrusion and travel time across nine planners." loading="lazy">
               <h2 class="subtitle has-text-centered">
-                The five planners on the same trials. Figure labels use internal planner names; <code>joint (oracle)</code> is the MPC + perfect-forecast row. The best <code>J</code> is not the safest row — cost trades travel time against intrusion, as the objective intends.
+                The nine planners on the same trials. Figure labels use compact internal names; <code>MPC + oracle</code> is the perfect-forecast upper bound. The best <code>J</code> is not the safest row — cost trades travel time against intrusion, as the objective intends.
               </h2>
             </div>
             <div class="item">
               <img src="static/images/lambda_sweep.png" alt="Sweep of the social-cost weight showing the trade-off between intrusion and travel time." loading="lazy">
               <h2 class="subtitle has-text-centered">
-                Sweeping <code>λ₁</code>: the soft social cost is bought with travel time. Measured before the switch to ORCA agents.
+                Sweeping <code>λ₁</code> on the current ORCA scenes: higher values buy lower intrusion and fewer contacts at a travel-time cost; <code>λ₁ ≈ 0.5</code> minimises <code>J</code> on these seeds.
               </h2>
             </div>
             <div class="item">
               <img src="static/images/failure_cases.png" alt="Visualizations of the hardest trials, where agents cut across the robot's route." loading="lazy">
               <h2 class="subtitle has-text-centered">
-                The hardest trials rather than outright failures: the largest intrusions, where an agent cut across the robot's route. Measured before the switch to ORCA agents.
+                The hardest trials rather than outright failures: the largest intrusions, where an agent cut across the robot's route.
               </h2>
             </div>
             <div class="item">
@@ -267,7 +267,7 @@
             <div class="item">
               <img src="static/images/benchmark_agents.png" alt="Average and final displacement error plotted against the number of agents for three predictors." loading="lazy">
               <h2 class="subtitle has-text-centered">
-                ADE / FDE against agent count <em>M</em>. The joint models gain as the crowd grows.
+                ADE / FDE against agent count <em>M</em>. The diffusion model's advantage persists across crowd density.
               </h2>
             </div>
             <div class="item">
@@ -309,8 +309,8 @@
     <section class="section">
       <div class="container is-max-desktop content">
         <h2 class="title is-3">Method</h2>
-        <p>All predictors share a scale-free representation where entity positions are normalised by arena size, consuming shared observations over <code>N = M + 1</code> entities to output joint forecasts over horizon <em>H</em>. Three predictors implement this interface: constant velocity; a reduced Trajectron++ baseline using a discrete conditional VAE over interaction modes; and a compact MotionDiffuser-style diffusion model combining a GRU history encoder with a self-attention transformer block across entity tokens. Both learned predictors also encode an ego-centric local road/off-road patch, so the forecast can condition on the corridor geometry rather than histories alone. On a CPU budget, the diffusion model uses <code>x0</code>-prediction rather than noise prediction, a cosine noise schedule ensuring terminal noise purity, and residual diffusion over a constant-velocity prior to focus capacity on interaction adjustments.</p>
-<p>The planner executes four stages: forecasting, generating 12 candidate unicycle manoeuvres along the route, scoring candidates against predicted modes using progress, intrusion, freeze, and off-road penalties with a hard barrier check, and filtering commands through a reactive clearance guard against current state. In safety diffusion mode, the robot trajectory is pinned via inpainting and projected onto the hard-constraint safe set during reverse diffusion, establishing safety directly within plan generation. An oracle ablation replaces predictions with ground-truth futures to establish an upper performance bound.</p>
+        <p>All predictors share a scale-free representation where entity positions are normalised by arena size, consuming shared observations over <code>N = M + 1</code> entities to output joint forecasts over horizon <em>H</em>. Three predictors implement this interface: constant velocity; a reduced Trajectron++ baseline using a discrete conditional VAE with a bivariate-Gaussian NLL decoder and 20 modes; and a compact MotionDiffuser-style diffusion model combining a GRU history encoder with a self-attention transformer block across entity tokens. Both learned predictors also encode an ego-centric local road/off-road patch, so the forecast can condition on the corridor geometry rather than histories alone. On a CPU budget, the diffusion model uses <code>x0</code>-prediction rather than noise prediction, a cosine noise schedule ensuring terminal noise purity, and residual diffusion over a constant-velocity prior; the residual and Trajectron displacements are standardised to unit variance, without which the diffusion signal is only a few percent of the noise. Training uses a warm-up + cosine schedule and early stopping.</p>
+<p>The planner executes four stages: forecasting, generating route-following unicycle manoeuvres (plus turn-in-place and wide-arc escape candidates when an agent is already inside the safety radius), scoring candidates against predicted modes using progress, intrusion, freeze, and off-road penalties with a mode-mass-gated hard barrier check, and filtering commands through a reactive clearance guard against current state. In safety diffusion mode, the robot trajectory is pinned via inpainting and projected onto the hard-constraint safe set during reverse diffusion, establishing safety directly within plan generation. An oracle ablation replaces predictions with ground-truth futures to establish an upper performance bound.</p>
 
         <div class="columns is-multiline">
           <div class="column is-half">
@@ -339,8 +339,9 @@
     <section class="section hero is-light">
       <div class="container is-max-desktop content">
         <h2 class="title is-3">Results</h2>
-        <p>The five-planner benchmark evaluates distinct navigation mechanisms over sixteen trials on out-of-sample seeds 100 to 115 (<em>M</em> = 7, two goals per trial), with two perfect-knowledge references to isolate forecasting from planning. Path following sets the uncoordinated floor where the robot does not yield at all, and is not counted as a baseline. Peer-level ORCA asks how far reciprocal etiquette alone can go, while adding a constant-velocity forecast to ORCA isolates the value of having any future prediction at all. The remaining two rows benchmark reactive repulsion against full model-predictive control under ground-truth agent futures as an upper bound.</p>
-<p>Three findings structure the results. First, the crowd absorbs the robot: doing nothing yields 11 contact events, whereas running the agents' own ORCA policy yields 1 for roughly 3 s of extra travel. A robot that behaves like a well-mannered peer is already most of the way there, establishing the baseline any learned planner must beat. Second, prediction buys distance, not non-collision: adding a constant-velocity forecast to ORCA leaves contacts at 1 but cuts intrusion from 7.99 to 6.42 and cost J from 93.13 to 91.67, turning bare non-collision into comfortable clearance. Third, residual contacts reflect geometry rather than policy. The perfect-knowledge MPC row still records two events, both involving workers walking into the robot from outside their own field of view (bearings +122° and +140° against a 60° half-angle) while the robot was stopped or crawling. The barrier is symmetric but the actuator is not: the planner can decline to enter someone's space, but it cannot step out of one within 0.5 s, making penetrations of 0.6 cm and 2.7 cm unavoidable in the final 0.5 s step. What the table does not show is whether learned predictors improve navigation cost, because learned planner rows are not yet re-measured on the current agent policy.</p>
+        <p>The planner benchmark evaluates distinct navigation mechanisms over sixteen trials on out-of-sample seeds 100 to 115 (<em>M</em> = 7, two goals per trial), with two perfect-knowledge references to isolate forecasting from planning. Path following sets the uncoordinated floor where the robot does not yield at all, and is not counted as a baseline. Peer-level ORCA asks how far reciprocal etiquette alone can go, while adding a constant-velocity forecast to ORCA isolates the value of having any future prediction at all. The remaining rows compare reactive repulsion, full model-predictive control under ground-truth futures, and the learned joint planners.</p>
+<p>Three findings structure the results. First, the crowd absorbs the robot: doing nothing yields 11 contact events, whereas running the agents' own ORCA policy yields 1 for roughly 3 s of extra travel. A robot that behaves like a well-mannered peer is already most of the way there. Second, prediction buys distance, not non-collision: adding a constant-velocity forecast to ORCA leaves contacts at 1 but cuts intrusion from 7.99 to 6.42 and cost J from 97.81 to 97.23. Third, the learned diffusion planner now matches the perfect-knowledge MPC row on cost (106.97 vs 107.04) and intrusion (5.13 vs 4.97), while using only its own forecast; it has two one-step contacts versus zero for the oracle. ORCA remains cheaper in J because it is faster, not because it is safer: the diffusion planner trades about 7.2 s of travel for a much lower intrusion integral. The joint CV and reduced Trajectron++ rows are slower and less safe, consistent with their open-loop forecast quality.</p>
+<p>The two diffusion contacts are one-step grazes: a worker steps into the robot from outside its own field of view while the robot is already stopped, and the robot cannot step out of a person's space within the same 0.5 s step. Targeted turn-in-place and wide-arc escape candidates, gated on the measured contact state, removed the earlier long lingering contact (seed 102) that previously produced 76 of 84 contact steps. The safety-diffusion variant is slightly cheaper and has a slightly lower intrusion but one more short contact, so projecting the robot row inside reverse diffusion is not uniformly better in closed loop.</p>
 
         <div class="table-container">
           <table class="table is-fullwidth is-size-7">
@@ -363,7 +364,7 @@
                 <td>100%</td>
                 <td>11</td>
                 <td>24</td>
-                <td>90.58</td>
+                <td>91.81</td>
                 <td>82.2</td>
                 <td>8.36</td>
               </tr>
@@ -373,7 +374,7 @@
                 <td>100%</td>
                 <td>1</td>
                 <td>2</td>
-                <td>93.13</td>
+                <td>97.81</td>
                 <td>85.1</td>
                 <td>7.99</td>
               </tr>
@@ -383,7 +384,7 @@
                 <td>100%</td>
                 <td>1</td>
                 <td>2</td>
-                <td>91.67</td>
+                <td>97.23</td>
                 <td>85.2</td>
                 <td>6.42</td>
               </tr>
@@ -393,7 +394,7 @@
                 <td>100%</td>
                 <td>0</td>
                 <td>0</td>
-                <td>90.20</td>
+                <td>106.04</td>
                 <td>86.1</td>
                 <td>4.11</td>
               </tr>
@@ -401,11 +402,51 @@
                 <td>MPC + perfect forecast</td>
                 <td>perfect</td>
                 <td>100%</td>
-                <td>2</td>
-                <td>2</td>
-                <td><strong>88.58</strong></td>
-                <td>86.4</td>
-                <td><strong>1.97</strong></td>
+                <td>0</td>
+                <td>0</td>
+                <td>107.04</td>
+                <td>92.6</td>
+                <td>4.97</td>
+              </tr>
+              <tr>
+                <td>Joint planner (constant velocity)</td>
+                <td>CV</td>
+                <td>100%</td>
+                <td>4</td>
+                <td>7</td>
+                <td>116.79</td>
+                <td>97.0</td>
+                <td>7.63</td>
+              </tr>
+              <tr>
+                <td><strong>Joint planner (diffusion)</strong></td>
+                <td>diffusion</td>
+                <td>100%</td>
+                <td><strong>2</strong></td>
+                <td><strong>2</strong></td>
+                <td><strong>106.97</strong></td>
+                <td>92.3</td>
+                <td><strong>5.13</strong></td>
+              </tr>
+              <tr>
+                <td>Joint planner (Trajectron++)</td>
+                <td>Trajectron++</td>
+                <td>100%</td>
+                <td>4</td>
+                <td>27</td>
+                <td>123.16</td>
+                <td>97.2</td>
+                <td>15.14</td>
+              </tr>
+              <tr>
+                <td>Joint planner (diffusion + safety)</td>
+                <td>diffusion</td>
+                <td>100%</td>
+                <td>3</td>
+                <td>3</td>
+                <td>106.70</td>
+                <td>92.1</td>
+                <td>4.88</td>
               </tr>
             </tbody>
           </table>
@@ -426,14 +467,14 @@
     <section class="section">
       <div class="container is-max-desktop content">
         <h2 class="title is-3">Predictor benchmark</h2>
-        <p>The open-loop predictor benchmark evaluates constant velocity, reduced Trajectron++, and conditional diffusion across held-out scenes using minimum average and final displacement errors. These performance figures are strictly preliminary: they were collected under earlier social-force agent dynamics before the transition to the reciprocal ORCA framework and before the road/off-road map input, and the learned models have not yet been evaluated in closed-loop navigation under the current simulation dynamics.</p>
-<p>The evaluation reveals a pronounced horizon split between kinematic extrapolation and joint learned models. At short horizons (<em>H</em> = 1 and <em>H</em> = 4 steps), constant velocity outperforms both neural models because agent motion remains smooth and largely linear across half-second control intervals. As the prediction horizon extends to <em>H</em> = 16 steps and agent density scales from <em>M</em> = 5 to 9, constant extrapolation degrades significantly. In this long-horizon regime, the structured interactions captured by joint attention dominate, with the diffusion model best or tied-best at <em>H</em> = 16 for every crowd density tested. Rather than selecting a single metric, the benchmark documents both regimes honestly to reflect the trade-off between short-term kinematic continuity and long-term interaction modelling.</p>
+        <p>The open-loop predictor benchmark evaluates constant velocity, reduced Trajectron++, and conditional diffusion across held-out scenes using minimum average and final displacement errors (best-of-<em>K</em>, matching each paper's protocol).</p>
+<p>After standardising the diffusion target and training the reduced Trajectron++ with its Gaussian-NLL objective, the diffusion model ties constant velocity at <em>H</em> = 1 and beats it at every longer horizon for every crowd density tested. At <em>H</em> = 16 it is about 35% lower in ADE/FDE (<em>M</em> = 5: 0.73/1.75 vs 1.13/2.72; <em>M</em> = 9: 0.73/1.73 vs 1.13/2.73). The reduced Trajectron++ improves substantially at short horizons but remains behind constant velocity at <em>H</em> = 8 and 16; it is a like-for-like multimodal baseline, not a state-of-the-art result. The earlier long-horizon failure of both learned models was dominated by target-scale and mode-collapse issues, not by the joint architecture itself.</p>
 
         <div class="table-container">
           <table class="table is-fullwidth is-size-7">
             <thead>
               <tr>
-                <th>Model</th>
+                <th>Model (M = 7)</th>
                 <th>ADE H=1</th>
                 <th>ADE H=4</th>
                 <th>ADE H=16</th>
@@ -443,31 +484,31 @@
             <tbody>
               <tr>
                 <td>Constant velocity</td>
-                <td><strong>0.15</strong></td>
-                <td><strong>0.48</strong></td>
-                <td>2.71</td>
-                <td>5.97</td>
+                <td><strong>0.05</strong></td>
+                <td>0.18</td>
+                <td>1.15</td>
+                <td>2.79</td>
               </tr>
               <tr>
                 <td>Trajectron++ (reduced)</td>
-                <td>0.40</td>
-                <td>0.78</td>
-                <td>2.68</td>
-                <td>5.30</td>
+                <td>0.21</td>
+                <td>0.53</td>
+                <td>1.77</td>
+                <td>3.49</td>
               </tr>
               <tr>
                 <td>Diffusion (K=6)</td>
-                <td>0.58</td>
-                <td>0.62</td>
-                <td><strong>2.28</strong></td>
-                <td><strong>4.59</strong></td>
+                <td><strong>0.05</strong></td>
+                <td><strong>0.13</strong></td>
+                <td><strong>0.74</strong></td>
+                <td><strong>1.79</strong></td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <div class="prelim-note">
-          <strong>Preliminary numbers.</strong> These predate the switch to ORCA agents. Retraining and the re-sweep are in progress, and the README marks the same caveat.
+          <strong>Held-out scenes.</strong> Best-of-<em>K</em> over the held-out test seeds; the complete horizon and crowd-density sweep is in <code>figures/benchmark.json</code>.
         </div>
       </div>
     </section>
@@ -573,8 +614,10 @@ python -m venv .venv &amp;&amp; .venv/bin/pip install -e ".[dev,ml]"
 
 # one closed-loop trial, with animation
 python -m construction_nav trial --seed 0 --agents 7 --planner joint --animate
-# the five-planner table
-python scripts/evaluate_planners.py --baselines-only --agents 7 --trials 16
+# the nine-planner table (learned rows need checkpoints/)
+python scripts/evaluate_planners.py --agents 7 --trials 16
+# manoeuvre-stratified forecast diagnostics
+python scripts/stratified_eval.py --agents 7 --trials 8
 # Robotarium social-navigation demos
 python -m construction_nav robotarium --agents 5 --planner joint --seeds 24</code></pre>
       </div>
@@ -585,7 +628,7 @@ python -m construction_nav robotarium --agents 5 --planner joint --seeds 24</cod
       <div class="container is-max-desktop content">
         <h2 class="title is-3">Limitations</h2>
         <p>Several structural constraints define the scope of this project. Validation uses a miniature arena with scaled agents rather than a physical site robot with real perception. Vehicle dynamics are kinematic bicycle models, leaving momentum and load out of scope. Because ORCA is solved in velocity space and projected onto unicycle and bicycle kinematics, theoretical guarantees hold for commanded velocities rather than exactly for integrated poses.</p>
-<p>In the prediction benchmark, reported metrics are preliminary, having been collected under older social-force dynamics prior to the switch to ORCA agents. The reduced Trajectron++ model serves as a like-for-like baseline rather than a faithful reproduction, and full-scale MotionDiffuser replication is out of scope. Finally, the joint planner evaluates hard constraints against predicted trajectory modes with a reactive guard covering measured states; a true control-barrier-function safety filter would harden the system further. The off-road cost is applied to the robot only: agents follow their graph routes without an off-road controller term, and the learned predictors see a local road patch but not a full map encoder.</p>
+<p>The reduced Trajectron++ model serves as a like-for-like baseline rather than a faithful reproduction, and full-scale MotionDiffuser replication is out of scope. The diffusion sampler produces a diverse set of samples; the reported error is best-of-<em>K</em>, and the sample mean is less accurate on short horizons. Finally, the joint planner evaluates hard constraints against predicted trajectory modes with a reactive guard covering measured states; a true control-barrier-function safety filter would harden the system further. The off-road cost is applied to the robot only: agents follow their graph routes without an off-road controller term, and the learned predictors see a local road patch but not a full map encoder.</p>
       </div>
     </section>
 

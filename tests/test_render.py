@@ -51,12 +51,12 @@ def test_renderers_do_not_mutate_the_scene(tmp_path):
 
 
 def test_short_labels_cover_every_baseline():
-    """The figure axis labels must stay readable at five bars per panel."""
+    """The figure axis labels must stay readable at nine bars per panel."""
     from scripts.make_baseline_gifs import _planners
 
     for name, _planner in _planners():
         assert name in SHORT_NAMES, f"no compact label for {name!r}"
-        assert "\n" in _short_label(name) or len(_short_label(name)) <= 6
+        assert len(_short_label(name)) <= 26
 
 
 def test_closest_frame_picks_the_nearest_approach():

@@ -31,13 +31,16 @@ Development proceeds in three vertical slices. **All three are complete**:
   working/moving state machine, ORCA reciprocal avoidance, FOV/blindspot sensing).
 - Metrics: ADE / FDE (Eq. 1), barrier terms `h_S`/`h_C` (Eq. 2), cost `J` (Eq. 3).
 - Predictors: **constant velocity**, a **reduced Trajectron++** (RNN + discrete
-  CVAE), and a **MotionDiffuser-style conditional diffusion** model, both jointly
-  over all agents *and* the robot.
+  CVAE, Gaussian-NLL decoder, 20 modes), and a **MotionDiffuser-style conditional
+  diffusion** model with a standardised CV residual, both jointly over all agents
+  *and* the robot.
 - **Joint predictor + planner** with multimodal prediction, safety constraints
-  projected **inside reverse diffusion**, a per-type `D_S`/`D_C` hard-constraint
-  filter, and the `oracle` perfect-knowledge variant.
+  projected **inside reverse diffusion**, a per-type `D_S`/`D_C` mode-mass-gated
+  hard-constraint filter, targeted escape manoeuvres, and the `oracle`
+  perfect-knowledge variant.
 - Open-loop evaluation harness and a **benchmark of ADE/FDE vs horizon `H` and
-  agent count `M`**.
+  agent count `M`**, plus manoeuvre-stratified diagnostics (straight/turn/start/
+  stop/interaction).
 - Randomized-trial **planner evaluation**: comparison against the fixed-radius
   baseline, a `lambda_1` sweep, and a failure/hard-case study.
 - Robotarium bridge (all entities as Robotarium robots) and social-navigation demos,
@@ -265,12 +268,23 @@ choices matter on a CPU budget:
   starts from the CV baseline's accuracy and spends its capacity on the
   interaction-driven corrections that make the forecast multimodal.
 
+The residual is standardised to unit variance (`target_scale` in the
+checkpoint), which is the usual trajectory normalisation for diffusion. Without
+it the arena-normalised residual has a standard deviation of only ~0.03 while the
+noise is O(1), so the denoiser is trying to recover a signal that is a few
+percent of the noise. Training also uses a warm-up + cosine LR schedule and
+early stopping on the validation loss.
+
 ### Reduced Trajectron++ (`predict/trajectron.py`)
 
 An in-repo, much smaller Trajectron++: the same joint encoder, a **discrete
-conditional VAE** (categorical latent over interaction modes) trained with
-reconstruction + categorical KL, and a per-entity decoder. Inference returns one
-trajectory per mode with the prior's mode probabilities as weights.
+conditional VAE** (categorical latent over interaction modes) and a per-entity
+decoder. The decoder emits a **bivariate Gaussian** per future step and is trained
+with the paper's Gaussian negative log-likelihood plus categorical KL; the
+Gumbel-Softmax temperature and KL weight are annealed. Futures are standardised
+to unit variance and the model uses 20 modes, matching the paper's best-of-20
+evaluation protocol. Inference returns one trajectory per mode with the prior's
+mode probabilities as weights.
 
 ## Planner: joint predictor + planner
 
@@ -286,13 +300,16 @@ step it:
    sampling process rather than checked only afterwards, which is the
    MotionDiffuser-style coupling.
 2. **Proposes** a small set of local manoeuvres by integrating the unicycle along
-   the graph route at several speed scales and heading offsets.
+   the graph route at several speed scales and heading offsets. When an agent has
+   already walked inside the robot's `D_S`, it adds turn-in-place and wide-arc
+   escape candidates; these are gated on the measured state so they do not create
+   a local minimum during normal navigation.
 3. **Scores** each manoeuvre with the Eq. (3) ingredients against every predicted
    mode and the *per-type* `D_S` / `D_C`: a progress term (travel-time proxy),
    `lambda_1 * sum max(0, -h_C)`, `lambda_2 * T_freeze`, the off-road deficit
    `lambda_3 * sum max(0, margin - road_margin)` along the candidate path, and a
-   hard-constraint feasibility test `h_S >= 0` in every mode with non-zero
-   weight.
+   hard-constraint test gated on the **probability mass** of violating modes (a
+   single low-weight diffusion sample cannot freeze the planner).
 4. **Filters** the chosen command through a reactive clearance guard that scales
    the speed to zero as the clearance to any agent vanishes, enforcing the hard
    constraint against the *real* state even when the forecast is wrong. If no
@@ -343,17 +360,14 @@ the same controller could do if prediction were free.
 
 ## Evaluation
 
-> **Numbers below predate the ORCA switch.** They were measured with the
-> social-force agents and the previous layout, and the checkpoints were trained
-> on that distribution. Re-running `scripts/train.py`, `scripts/benchmark.py` and
-> `scripts/evaluate_planners.py` is the next step and will refresh these tables,
-> `figures/*.json` and the plotted figures.
-
 `evaluate.evaluate_predictor` scores any predictor on closed-loop rollouts:
 the environment is advanced under the nominal policy, the predictor is asked to
 forecast at each step, and its forecast is compared with the positions the rollout
 actually visited (open-loop evaluation, exactly how the training data was built).
-Multimodal predictors are scored with best-of-`K` (`min_ade` / `min_fde`).
+Multimodal predictors are scored with best-of-`K` (`min_ade` / `min_fde`). The
+diffusion sampler is stochastic, so `run_trial` and `evaluate_predictor` seed the
+torch RNG from the scene seed: repeated evaluations are reproducible and paired
+planners see the same sampling noise.
 
 `scripts/benchmark.py` sweeps the **forecast horizon `H`** and the **agent count
 `M`**, training one diffusion and one Trajectron++ model per `M` and scoring both
@@ -364,32 +378,59 @@ Representative numbers (held-out test scenes, best-of-`K`, metres, `M = 7`):
 
 | model | ADE `H=1` | ADE `H=4` | ADE `H=16` | FDE `H=16` |
 |---|---|---|---|---|
-| constant velocity | 0.15 | 0.48 | 2.71 | 5.97 |
-| trajectron++ (reduced) | 0.40 | 0.78 | 2.68 | 5.30 |
-| diffusion (`K=6`) | 0.58 | 0.62 | **2.28** | **4.59** |
+| constant velocity | **0.05** | 0.18 | 1.15 | 2.79 |
+| trajectron++ (reduced) | 0.21 | 0.53 | 1.77 | 3.49 |
+| diffusion (`K=6`) | **0.05** | **0.13** | **0.74** | **1.79** |
 
-Two trends stand out. Constant velocity wins at **short** horizons (the motion is
-smooth and nearly linear at `dt = 0.5 s`), while the **joint** models win at long
-horizons and as the crowd grows `M = 5 -> 9`, where interaction structure matters
-most. The diffusion model is best or tied-best at `H = 16` for every `M` tested,
-and improves relative to the baselines as `M` increases.
+The diffusion model now ties constant velocity at `H=1` and beats it at every
+longer horizon for every `M` tested: at `H=16` it is about 35% lower in ADE/FDE
+(`M=5`: 0.73/1.75 vs 1.13/2.72; `M=9`: 0.73/1.73 vs 1.13/2.73). The reduced
+Trajectron++ improves substantially at short horizons with the Gaussian-NLL
+objective, but remains behind constant velocity at `H=8` and `H=16`; it is kept as
+a like-for-like multimodal baseline, not as a state-of-the-art result. The
+earlier failure of both learned models at long horizons was dominated by
+target-scale and mode-collapse issues, not by the joint architecture itself.
+
+`scripts/stratified_eval.py` breaks the aggregate ADE down by manoeuvre. On eight
+held-out seeds (`M=7`, best-of-`K`, metres):
+
+| subset | `H=8` CV | `H=8` diffusion | `H=8` Trajectron++ | `H=16` CV | `H=16` diffusion | `H=16` Trajectron++ |
+|---|---|---|---|---|---|---|
+| all | 0.49 | **0.31** | 0.63 | 1.31 | **0.78** | 1.10 |
+| straight | 0.24 | **0.19** | 0.95 | 0.73 | **0.48** | 1.54 |
+| turn | 1.83 | **1.48** | **1.15** | 3.36 | 2.36 | **1.98** |
+| static | 0.50 | **0.23** | **0.20** | 1.28 | 0.64 | **0.53** |
+| start | 1.10 | **0.90** | **0.60** | 1.96 | 1.48 | **1.08** |
+
+The diffusion model's advantage is not confined to turns: it also reduces the
+short-horizon error on straight and static windows, which was the failure mode
+before target scaling. Trajectron++ is strongest on turns and starts (where its
+20 modes help) but pays for it on straight windows.
 
 ### Planner evaluation
 
-`scripts/evaluate_planners.py --baselines-only` runs the checkpoint-free planners
-on the same randomized sites (out-of-sample seeds 100-115, `M = 7`, two goals per
-trial) and reports Eq. (3). 16 trials each:
+`scripts/evaluate_planners.py` runs the checkpoint-free planners and the learned
+planners on the same randomized sites (out-of-sample seeds 100-115, `M = 7`, two
+goals per trial) and reports Eq. (3). 16 trials each:
 
 | planner | prediction | role | success | contact events | (steps) | `J` | travel (s) | intrusion |
 |---|---|---|---|---|---|---|---|---|
-| Path following | none | floor, not counted as a baseline | 100% | 11 | 24 | 90.58 | 82.2 | 8.36 |
-| **ORCA** | none | **baseline** | 100% | **1** | 2 | 93.13 | 85.1 | 7.99 |
-| ORCA + Constant Velocity forecasting | constant velocity | isolation control: prediction inside a fixed reactive planner | 100% | **1** | 2 | **91.67** | 85.2 | **6.42** |
-| fixed-radius avoidance + perfect trajectory forecasting | perfect | reference: perfect knowledge, cheapest controller | 100% | **0** | 0 | 90.20 | 86.1 | 4.11 |
-| MPC + perfect trajectory forecasting | perfect | Eq. (3) upper bound on the same controller as the learned rows | 100% | 2 | 2 | **88.58** | 86.4 | **1.97** |
+| Path following | none | floor, not counted as a baseline | 100% | 11 | 24 | 91.81 | 82.2 | 8.36 |
+| **ORCA** | none | **baseline** | 100% | **1** | 2 | 97.81 | 85.1 | 7.99 |
+| ORCA + Constant Velocity forecasting | constant velocity | isolation control: prediction inside a fixed reactive planner | 100% | **1** | 2 | 97.23 | 85.2 | 6.42 |
+| fixed-radius avoidance + perfect trajectory forecasting | perfect | reference: perfect knowledge, cheapest controller | 100% | **0** | 0 | 106.04 | 86.1 | 4.11 |
+| MPC + perfect trajectory forecasting | perfect | Eq. (3) upper bound on the same controller as the learned rows | 100% | **0** | 0 | 107.04 | 92.6 | 4.97 |
+| joint planner (constant velocity) | constant velocity | learned controller with a kinematic forecast | 100% | 4 | 7 | 116.79 | 97.0 | 7.63 |
+| **joint planner (diffusion)** | diffusion | **learned planner** | 100% | **2** | **2** | **106.97** | 92.3 | **5.13** |
+| joint planner (Trajectron++) | Trajectron++ | second learned predictor | 100% | 4 | 27 | 123.16 | 97.2 | 15.14 |
+| joint planner (diffusion + safety diffusion) | diffusion | safety projected inside reverse diffusion | 100% | 3 | 3 | 106.70 | 92.1 | 4.88 |
 
-All five are checkpoint-free, so the numbers are valid as measured. Every planner
-reaches both goals, so the differences are in safety and cost.
+The first five rows are checkpoint-free; the last four use the learned models.
+Every planner reaches both goals, so the differences are in safety and cost.
+Off-road integrals (m·s, `lambda_3 = 2`) are 0.61 (path following), 2.34 (ORCA),
+4.04 (MPC oracle), 4.34 (joint diffusion) and 7.92 (fixed-radius oracle): the
+learned planner stays close to the MPC oracle on road compliance, and the
+off-road term contributes about 8.7 to its `J`.
 
 `contact events` counts one incident per agent per contact episode -- an agent
 held inside the hard radius for ten consecutive steps contributes one event, not
@@ -401,43 +442,46 @@ centre-to-centre from the robot.
 Running the agents' own policy already cuts contact events from 11 to 1, for ~3 s
 of extra travel over doing nothing: the crowd absorbs the robot rather than the
 robot avoiding the crowd. Giving ORCA a *predicted* state in addition to the
-current one is what turns "does not collide" into "keeps its distance"
-(intrusion 7.99 -> 6.42, `J` down).
+current one turns "does not collide" into "keeps its distance" (intrusion
+7.99 -> 6.42, `J` down).
 
-Why the perfect-knowledge row still shows two contact events: both are workers
-walking into the robot from **outside their own field of view** (robot bearing
-+122 deg and +140 deg in the human's frame, FOV half-angle 60 deg), and in both
-the robot was already stopped or crawling. The hard constraint
-`h_S = |p_R - p_m|^2 - D_S^2` is symmetric, but the robot's actuator is not: the
-planner can decline to enter a person's space, it cannot step out of one. At
-`dt = 0.5 s` a human at 0.7-0.9 m/s covers 0.35-0.45 m per decision, more than
-the 0.9-1.0 cm that separated them, so the graze is unavoidable in the final
-step. Penetration was 0.6 cm (seed 105) and 2.7 cm (seed 115). The two
-path-following and ORCA contacts on these seeds are the same phenomenon.
+The learned diffusion planner is the main result. It matches the perfect-knowledge
+MPC row on cost (`106.97` vs `107.04`) and intrusion (`5.13` vs `4.97`), while
+using only its own forecast; it has two one-step contacts versus zero for the
+oracle. It trades about 7.2 s of travel relative to ORCA for a much lower
+intrusion integral (`5.13` vs `7.99`); ORCA is still cheaper in `J` because it is
+faster, not because it is safer. The joint CV row is slower and less safe than
+diffusion, and the reduced Trajectron++ remains the weakest learned planner,
+consistent with its open-loop forecast.
 
-**Not yet measured — pending predictor retraining.** The learned rows below are
-from the previous dynamics (social-force agents, single-goal trials) and predate
-the road/off-road map input, so their `J` and travel time are not comparable with
-the table above. They are kept only as a record, not as results:
+The two diffusion contacts are one-step grazes: a worker steps into the robot
+from outside its own field of view while the robot is already stopped. The
+planner cannot step out of a person's space within the same 0.5 s step. The
+targeted turn-in-place/wide-arc escape candidates and mode-mass-gated hard check
+removed the earlier long lingering contact (seed 102), which previously produced
+76 of 84 contact steps. The safety-diffusion variant is slightly cheaper and has
+a slightly lower intrusion but one more short contact, so projecting the robot
+row inside reverse diffusion is not uniformly better in closed loop.
 
-| planner (stale) | success | collision steps | `J` | travel (s) | intrusion |
-|---|---|---|---|---|---|
-| joint (constant velocity) | 100% | 4 | 36.61 | 35.3 | 1.27 |
-| joint (trajectron++, reduced) | 100% | 2 | 35.85 | 35.1 | 0.75 |
-| joint (diffusion) | 100% | 1 | 35.89 | 35.1 | 0.67 |
-| joint (diffusion + safety diffusion) | 100% | 1 | 35.86 | 35.0 | 0.71 |
+The 32-seed failure scan (seeds 100-131, beyond the 16 comparison seeds) still
+reaches every goal. Its hardest case is seed 126: one 17-step contact and a 361
+intrusion integral, where the robot follows a dense corridor; seeds 112, 115 and
+118 are one-step grazes. `figures/failure_cases.png` shows the four.
 
-When they are re-run against the ORCA scenes, the **predictor-quality ablation**
-is those four rows (a weaker forecast should collide and intrude more), and the
-**planner ablation** is `MPC + perfect trajectory forecasting` versus the
-learned rows.
+The **predictor-quality ablation** is the four joint rows against the two
+perfect-knowledge rows: better forecasts produce lower cost and fewer contact
+steps. The **planner ablation** is MPC + perfect forecasting versus the learned
+rows.
 
-Sweeping `lambda_1` (diffusion planner, with and without the reactive safety
-filter) made the trade-off explicit (stale, same caveat): going from
-`lambda_1 = 0` to `5` cut the intrusion integral from `0.77` to `0.40` and removed
-the remaining collision steps, at the price of `J` rising from `35.5` to `37.3`
-(about +1.5 s of travel time) -- the soft social cost is bought with time, as
-Eq. (3) intends.
+Sweeping `lambda_1` (diffusion planner, 16 seeds, diffusion sampling seeded per
+trial) makes the trade-off explicit. With the reactive guard, `lambda_1 = 0.5`
+minimises `J` (103.03) at intrusion 4.32 and 2 contacts; raising it to `5` cuts
+intrusion to 1.73 and removes the remaining contacts, at `J = 108.75` and 95.0 s
+travel. The default `lambda_1 = 1` sits between them (106.97, 5.13, 2 contacts).
+Without the guard the same qualitative trend appears, with slightly lower `J` at
+moderate `lambda_1`, but the contact count is not monotone; the guard is a modest
+safety margin rather than a free improvement. The sweep is reproducible because the diffusion sampler is
+seeded from the trial seed.
 
 ## Robotarium
 
@@ -674,9 +718,11 @@ environment determinism and the working/moving state machine, ORCA reciprocity
 and clearance, FOV-gated robot avoidance, ADE/FDE/barrier/cost closed forms,
 predictor shapes and velocity
 estimation, dataset generation and round-trip, the learned predictors (train,
-predict, save/load) and the CV prior, planner goal-reaching and static-obstacle
-avoidance, the joint planner (valid commands, oracle goal-reaching, the reactive
-guard, safety-in-reverse-diffusion projection) and the trial harness, Robotarium
+predict, save/load, target-scale round-trip, Gaussian NLL) and the CV prior,
+planner goal-reaching and static-obstacle avoidance, the joint planner (valid
+commands, oracle goal-reaching, the reactive guard, escape manoeuvres,
+safety-in-reverse-diffusion projection) and the trial harness, manoeuvre-
+stratified diagnostics, Robotarium
 coordinate mapping and demo seed ranking, and the Robotarium collision/boundary
 validation. Tests that need PyTorch skip cleanly without it.
 
@@ -692,7 +738,7 @@ construction_nav/
   env.py            generate_scene + ConstructionEnv (closed loop)
   map.py            road/off-road geometry, margin, and local map patches
   metrics.py        ADE / FDE / barriers / cost J
-  evaluate.py       open-loop predictor evaluation (ADE/FDE vs H, M)
+  evaluate.py       open-loop predictor evaluation (ADE/FDE vs H, M; stratified)
   trials.py         randomized-trial planner evaluation (cost J, ablations)
   render.py         static scene rendering
   render_anim.py    rollout animation (GIF / MP4)
@@ -704,7 +750,7 @@ construction_nav/
   planner/          planner interface, fixed-radius baseline, joint planner
   robotarium/       arena mapping, bridge, demos
   cli.py            `python -m construction_nav ...`
-scripts/            train / benchmark / planner-eval / figure / demo entry points
+scripts/            train / benchmark / planner-eval / stratified-eval / figure / demo
 tests/              pytest suite
 checkpoints/        trained model weights (git-ignored)
 ```
