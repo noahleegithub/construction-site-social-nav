@@ -19,7 +19,9 @@ from construction_nav.evaluate import PredictorScore
 COLORS = {
     "constant velocity": "#1f77b4",
     "trajectron++ (reduced)": "#ff7f0e",
+    "trajectron++": "#ff7f0e",
     "diffusion (K=6)": "#2ca02c",
+    "diffusion": "#2ca02c",
 }
 FALLBACK = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
 
@@ -86,6 +88,50 @@ def plot_training_curves(
     ax.grid(alpha=0.3, which="both")
     ax.legend(fontsize=8)
     return _save(fig, out_dir, "training_curves", dpi=dpi)
+
+
+def plot_stratified(
+    results: Mapping[str, Mapping[str, Mapping[int, tuple[float, int]]]],
+    out_dir: str | os.PathLike,
+    horizons: tuple[int, ...] = (8, 16),
+    subsets: tuple[str, ...] = (
+        "all", "straight", "turn", "static", "start", "stop", "interaction"
+    ),
+    dpi: int = 220,
+) -> list[Path]:
+    """Grouped bars of ADE per manoeuvre subset and forecast horizon.
+
+    ``results`` is ``{predictor: {subset: {horizon: (ade, n)}}}``, as returned
+    by :func:`construction_nav.evaluate.stratified_errors`.
+    """
+    names = list(results)
+    fig, axes = plt.subplots(
+        1, len(horizons), figsize=(6.0 * len(horizons), 3.8), squeeze=False
+    )
+    positions = np.arange(len(subsets))
+    width = 0.8 / max(len(names), 1)
+    for ax, horizon in zip(axes[0], horizons):
+        for j, name in enumerate(names):
+            values = [
+                results[name].get(subset, {}).get(horizon, (np.nan, 0))[0]
+                for subset in subsets
+            ]
+            ax.bar(
+                positions + (j - (len(names) - 1) / 2.0) * width,
+                values,
+                width,
+                label=name,
+                color=_color(name, j),
+            )
+        ax.set_xticks(positions)
+        ax.set_xticklabels(subsets, rotation=25, ha="right", fontsize=8.5)
+        ax.set_ylabel("ADE (m)")
+        ax.set_title(f"H = {horizon} steps")
+        ax.grid(alpha=0.3, axis="y")
+    axes[0][0].legend(fontsize=8)
+    fig.suptitle("Manoeuvre-stratified forecast error (best-of-K)")
+    fig.tight_layout()
+    return _save(fig, out_dir, "stratified_eval", dpi=dpi)
 
 
 #: Compact axis labels for the planner names. Keyed by the full display name so

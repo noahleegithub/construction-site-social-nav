@@ -20,6 +20,7 @@ import numpy as np
 from construction_nav import config as C
 from construction_nav.evaluate import SUBSETS, stratified_errors
 from construction_nav.predict import ConstantVelocityPredictor
+from construction_nav.render_metrics import plot_stratified
 
 
 def _load_predictors(checkpoint_dir: Path, log=print):
@@ -109,6 +110,11 @@ def main() -> None:
     out = args.out_dir / "stratified_eval.json"
     out.write_text(json.dumps(payload, indent=2))
     print(f"\nwrote {out}")
+    written = plot_stratified(
+        results, args.out_dir, horizons=tuple(args.horizons)
+    )
+    for path in written:
+        print(f"wrote {path}")
 
 
 if __name__ == "__main__":

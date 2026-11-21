@@ -405,7 +405,8 @@ held-out seeds (`M=7`, best-of-`K`, metres):
 The diffusion model's advantage is not confined to turns: it also reduces the
 short-horizon error on straight and static windows, which was the failure mode
 before target scaling. Trajectron++ is strongest on turns and starts (where its
-20 modes help) but pays for it on straight windows.
+20 modes help) but pays for it on straight windows. The corresponding chart is
+`figures/stratified_eval.png`.
 
 ### Planner evaluation
 
