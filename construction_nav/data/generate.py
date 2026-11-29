@@ -26,6 +26,11 @@ import numpy as np
 
 from construction_nav import config as C
 from construction_nav.env import ConstructionEnv, generate_scene
+from construction_nav.perception import (
+    VIS_FEATURES,
+    default_profile,
+    visibility_features,
+)
 
 #: entity kinds, in id order
 KINDS: tuple[str, ...] = ("human", "vehicle", "robot")
@@ -50,6 +55,8 @@ class Dataset:
     dt: float
     #: Ego-centric local road/off-road patches, ``(S, N, G, G)`` float32.
     map: np.ndarray | None = None
+    #: Visibility of the robot in each agent's frame, ``(S, N, VIS_FEATURES)``.
+    visibility: np.ndarray | None = None
 
     def __len__(self) -> int:
         return int(self.hist.shape[0])
@@ -117,18 +124,32 @@ def episode_windows(
     road_map = getattr(scene, "road_map", None)
     context = C.MAP_CONTEXT_FRAC * float(scene.arena_size)
 
-    hists, futures, kinds, state0, maps = [], [], [], [], []
+    hists, futures, kinds, state0, maps, vis = [], [], [], [], [], []
+    layout = scene.resolved_layout
+    profiles = [
+        a.profile or default_profile(a.kind, layout, a.carrying)
+        for a in scene.agents
+    ]
     for i in range(history - 1, t_total - horizon):
         hists.append(pos[:, i - history + 1 : i + 1, :])
         futures.append(pos[:, i + 1 : i + horizon + 1, :])
         kinds.append(kind)
         state0.append(states[:, i])
+        headings_i = _headings_at(pos, i)
+        rows = [
+            visibility_features(
+                pos[k, i], float(np.arctan2(headings_i[k][1], headings_i[k][0])),
+                pos[-1, i], profiles[k], scene.arena_size,
+            )
+            for k in range(n - 1)
+        ]
+        rows.append(np.zeros(VIS_FEATURES, dtype=np.float32))   # robot row
+        vis.append(np.stack(rows, axis=0))
         if road_map is not None and road_map.has_geometry:
-            headings = _headings_at(pos, i)
             maps.append(
                 np.stack(
                     [
-                        road_map.patch(pos[k, i], headings[k], context, C.MAP_PATCH)
+                        road_map.patch(pos[k, i], headings_i[k], context, C.MAP_PATCH)
                         for k in range(n)
                     ],
                     axis=0,
@@ -145,6 +166,7 @@ def episode_windows(
             np.zeros((0, n), np.int8),
             np.zeros((0, n), np.int8),
             np.zeros((0, n, C.MAP_PATCH, C.MAP_PATCH), np.float32),
+            np.zeros((0, n, VIS_FEATURES), np.float32),
         )
 
     return (
@@ -153,6 +175,7 @@ def episode_windows(
         np.asarray(kinds, dtype=np.int8),
         np.asarray(state0, dtype=np.int8),
         np.asarray(maps, dtype=np.float32),
+        np.asarray(vis, dtype=np.float32),
     )
 
 
@@ -167,10 +190,10 @@ def build_dataset(
     normalize: bool = True,
 ) -> Dataset:
     """Generate a dataset by rolling out one scene per seed."""
-    hists, futures, kinds, states, maps = [], [], [], [], []
+    hists, futures, kinds, states, maps, vis = [], [], [], [], [], []
     for seed in seeds:
         scene = generate_scene(seed=int(seed), num_agents=num_agents, arena=arena)
-        h, f, k, s, m = episode_windows(
+        h, f, k, s, m, v = episode_windows(
             scene, steps=steps, planner=planner, history=history, horizon=horizon
         )
         if len(h):
@@ -179,6 +202,7 @@ def build_dataset(
             kinds.append(k)
             states.append(s)
             maps.append(m)
+            vis.append(v)
 
     if not hists:
         raise RuntimeError("no windows generated; increase `steps`")
@@ -188,6 +212,7 @@ def build_dataset(
     kind = np.concatenate(kinds, axis=0)
     state = np.concatenate(states, axis=0)
     map_patches = np.concatenate(maps, axis=0)
+    visibility = np.concatenate(vis, axis=0)
 
     if normalize:
         hist = hist / arena
@@ -201,6 +226,7 @@ def build_dataset(
         arena=arena,
         dt=C.DT,
         map=map_patches,
+        visibility=visibility,
     )
 
 
@@ -217,6 +243,11 @@ def save_dataset(path: str | Path, data: Dataset) -> Path:
         arena=np.float32(data.arena),
         dt=np.float32(data.dt),
         map=data.map if data.map is not None else np.zeros((0,), np.float32),
+        visibility=(
+            data.visibility
+            if data.visibility is not None
+            else np.zeros((0,), np.float32)
+        ),
     )
     return path
 
@@ -234,6 +265,11 @@ def load_dataset(path: str | Path) -> Dataset:
             map=(
                 z["map"].astype(np.float32)
                 if "map" in z and z["map"].ndim == 4
+                else None
+            ),
+            visibility=(
+                z["visibility"].astype(np.float32)
+                if "visibility" in z and z["visibility"].ndim == 3
                 else None
             ),
         )

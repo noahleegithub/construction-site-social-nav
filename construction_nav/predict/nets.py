@@ -56,12 +56,18 @@ class EntityEncoder(nn.Module):
     patch is encoded by a small CNN and added to the token.
     """
 
-    def __init__(self, d_model: int = 64, n_kinds: int = 3, n_states: int = 2) -> None:
+    def __init__(
+        self, d_model: int = 64, n_kinds: int = 3, n_states: int = 2,
+        n_vis: int = 10,
+    ) -> None:
         super().__init__()
         self.d_model = d_model
         self.gru = nn.GRU(2, d_model, batch_first=True)
         self.kind = nn.Embedding(n_kinds, d_model)
         self.state = nn.Embedding(n_states, d_model)
+        # Analytic visibility/blindspot features (range, bearing, V, r_blind,
+        # load/attentiveness): see ``construction_nav.perception``.
+        self.vis = nn.Linear(n_vis, d_model)
         # Explicit last-position + velocity features: these are exactly what the
         # constant-velocity baseline uses, so giving them to the encoder lets the
         # learned models match it instead of having to rediscover finite
@@ -76,6 +82,7 @@ class EntityEncoder(nn.Module):
         kind: torch.Tensor,
         state: torch.Tensor,
         map_patch: torch.Tensor | None = None,
+        vis: torch.Tensor | None = None,
     ) -> torch.Tensor:
         b, n, t, _ = hist.shape
         h, _ = self.gru(hist.reshape(b * n, t, 2))
@@ -83,6 +90,8 @@ class EntityEncoder(nn.Module):
         vel = hist[:, :, -1, :] - hist[:, :, -2, :]
         motion = torch.cat([hist[:, :, -1, :], vel], dim=-1)
         h = h + self.kind(kind) + self.state(state) + self.motion(motion)
+        if vis is not None:
+            h = h + self.vis(vis)
         if map_patch is not None:
             patch = map_patch.reshape(b * n, 1, map_patch.shape[-2], map_patch.shape[-1])
             h = h + self.map(patch).reshape(b, n, self.d_model)

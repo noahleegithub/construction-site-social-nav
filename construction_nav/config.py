@@ -62,9 +62,21 @@ RADII_REF = {
 FOV_RANGE_REF = 4.5
 BLIND_RANGE_REF = 3.5
 
-HUMAN_SPEED_REF = 1.4             # m/s nominal
+HUMAN_SPEED_REF = 1.4             # m/s nominal (centre of the sampled range)
 VEHICLE_SPEED_REF = 1.0           # m/s nominal (site vehicles move slower than people)
+HUMAN_SPEED_RANGE_REF = (0.9, 1.9)     # per-agent cruise speed, m/s
+VEHICLE_SPEED_RANGE_REF = (0.6, 1.4)
+HUMAN_ACCEL_RANGE_REF = (0.5, 2.0)     # per-agent acceleration limit, m/s^2
+VEHICLE_ACCEL_RANGE_REF = (0.3, 0.9)
 VEHICLE_WHEELBASE_REF = 2.5       # m
+
+# Time-varying pace: a multiplicative Ornstein-Uhlenbeck factor around 1.0.
+# It only slows an agent below its per-agent cruise speed, so ``nominal_speed``
+# remains the hard cap used by ORCA and the planner.
+SPEED_FACTOR_MIN = 0.6
+SPEED_FACTOR_THETA_RANGE = (0.2, 0.5)   # mean-reversion rate, 1/s
+SPEED_FACTOR_SIGMA_RANGE = (0.08, 0.18)  # noise, 1/sqrt(s)
+SPEED_FACTOR_TRIP_RANGE = (0.85, 1.0)   # reset at the start of each trip
 
 LOOKAHEAD_REF = 6.0               # m lookahead along the route
 ARRIVAL_RADIUS_REF = 1.5          # m within which a station counts as reached
@@ -77,31 +89,20 @@ ORCA_TIME_HORIZON = 4.0           # s: look-ahead over which conflicts are avoid
 ORCA_NEIGHBOR_DIST_REF = 6.0      # m: neighbour interaction radius
 # Recovery-weight per kind: the pair splits the recovery vector in proportion
 # ``w_i / (w_i + w_j)``. A vehicle paired with a human therefore takes
-# 1/19 / (1/19 + 1) = 5 %, and the human does the other 95 % -- everyone yields
-# to vehicles. Like kinds always split 50/50.
-ORCA_RESPONSIBILITY = {"human": 1.0, "vehicle": 1.0 / 19.0}
+# 1/4 / (1/4 + 1) = 20 %, and the human does the other 80 % -- everyone still
+# yields to vehicles. Like kinds always split 50/50.
+HUMAN_CARRYING_FRACTION = 0.35     # share of humans carrying a load (static per episode)
+ORCA_RESPONSIBILITY = {"human": 1.0, "vehicle": 1.0 / 4.0}
 # Extra clearance on top of the combined radius. A human covers 0.7 m per 0.5 s
 # step at the reference scale, so without a margin the discretisation alone can
 # tunnel a pair through the constraint.
 ORCA_SAFETY_MARGIN_REF = 0.35     # m
 
-# ---------------------------------------------------------------------------
-# Contact fallback (social force)
-# ---------------------------------------------------------------------------
-
-# ORCA reasons in velocity space over a 4 s horizon and can still let a pair
-# drift into contact -- a slow vehicle with a 4.3 m turning circle, or two
-# agents converging on the same station berth. Below the *body* radius
-# ``D_S_i + D_S_j`` an exponential repulsion takes over, and any residual
-# overlap is resolved positionally. The fallback is inert above that radius, so
-# ordinary navigation is pure ORCA.
-SOCIAL_FORCE_GAIN = 2.0           # correction speed, in units of nominal speed
-SOCIAL_FORCE_DECAY_REF = 0.30     # m: exponential decay length of the fallback
-SOCIAL_FORCE_MAX_MULT = 3.0       # cap on the correction, x nominal speed
-# Positional de-overlap is capped per agent per step so recovery from a deep
-# overlap takes a few steps instead of teleporting.
-OVERLAP_MAX_PUSH_FRAC = 0.5       # x speed * dt
-OVERLAP_RELAX_ITERS = 4           # separation passes before the cap is applied
+# Agent motion is **pure ORCA**: there is no social-force or positional
+# de-overlap layer. ORCA is a continuous-time velocity guarantee, so at
+# dt = 0.5 s a pair can still briefly touch or overlap in dense scenes. That is
+# measured and reported (``ConstructionEnv.n_agent_overlap_steps`` and
+# ``max_agent_penetration``) rather than silently corrected.
 
 ROBOT_RADII_REF = {"D_S": 0.4, "D_C": 1.2}
 ROBOT_SPEED_REF = 1.4             # m/s nominal
@@ -148,6 +149,7 @@ HISTORY_STEPS = 8                 # observation window length
 LAMBDA_INTRUSION = 1.0            # lambda_1: safety-radius intrusion weight
 LAMBDA_FREEZE = 0.5               # lambda_2: freezing-time weight
 LAMBDA_OFFROAD = 2.0              # lambda_3: off-road distance-time weight
+LAMBDA_BLIND = 0.5                # predicted-blindspot exposure weight
 ROAD_MARGIN_FRAC = 0.02           # road buffer as a fraction of the arena
 
 # Local road/off-road patch fed to the learned predictors. The context is a
@@ -196,6 +198,10 @@ class Layout:
     # dynamics (metres, metres/second)
     human_speed: float
     vehicle_speed: float
+    human_speed_range: tuple[float, float]
+    vehicle_speed_range: tuple[float, float]
+    human_accel_range: tuple[float, float]
+    vehicle_accel_range: tuple[float, float]
     wheelbase: float
     robot_speed: float
 
@@ -204,7 +210,6 @@ class Layout:
     arrival_radius: float
     orca_neighbor_dist: float
     orca_safety_margin: float
-    social_force_decay: float
 
     @classmethod
     def for_arena(cls, arena: float, radius_floor: float = 0.0) -> "Layout":
@@ -249,6 +254,10 @@ class Layout:
             robot_radii={"D_S": robot_d_s, "D_C": robot_d_c},
             human_speed=HUMAN_SPEED_REF * k,
             vehicle_speed=VEHICLE_SPEED_REF * k,
+            human_speed_range=tuple(v * k for v in HUMAN_SPEED_RANGE_REF),
+            vehicle_speed_range=tuple(v * k for v in VEHICLE_SPEED_RANGE_REF),
+            human_accel_range=tuple(a * k for a in HUMAN_ACCEL_RANGE_REF),
+            vehicle_accel_range=tuple(a * k for a in VEHICLE_ACCEL_RANGE_REF),
             wheelbase=VEHICLE_WHEELBASE_REF * k,
             robot_speed=ROBOT_SPEED_REF * k,
             lookahead=LOOKAHEAD_REF * k,
@@ -256,9 +265,6 @@ class Layout:
             orca_neighbor_dist=max(ORCA_NEIGHBOR_DIST_REF * k, 2.5 * radius_floor),
             orca_safety_margin=max(
                 ORCA_SAFETY_MARGIN_REF * k, 0.5 * radius_floor
-            ),
-            social_force_decay=max(
-                SOCIAL_FORCE_DECAY_REF * k, 0.5 * radius_floor
             ),
         )
 

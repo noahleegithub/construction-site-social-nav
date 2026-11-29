@@ -13,18 +13,15 @@ import torch
 from construction_nav import config as C
 from construction_nav.data import KIND_TO_ID, ROBOT_KIND_ID, STATE_TO_ID
 from construction_nav.env import Observation
+from construction_nav.perception import VIS_FEATURES, observation_visibility
 
 ROBOT_STATE_ID = STATE_TO_ID["moving"]
 
 
 def obs_tensors(
     obs: Observation, device: str = "cpu"
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Return ``(hist, kind, state, map)`` with a leading batch axis of size 1.
-
-    ``map`` is an ego-centric local road/off-road patch per entity, or ``None``
-    when the observation has no map geometry.
-    """
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Return ``(hist, kind, state, map, visibility)`` with a batch axis."""
     hist = np.concatenate([obs.histories, obs.robot_history[None]], axis=0)
     hist = hist / float(obs.arena)
     kind = np.array(
@@ -32,6 +29,15 @@ def obs_tensors(
     )
     state = np.array(
         [STATE_TO_ID[s] for s in obs.agent_state] + [ROBOT_STATE_ID], dtype=np.int64
+    )
+
+    vis = getattr(obs, "visibility", None)
+    if vis is None:
+        vis = observation_visibility(obs)
+    vis = np.concatenate(
+        [np.asarray(vis, dtype=np.float32).reshape(-1, VIS_FEATURES),
+         np.zeros((1, VIS_FEATURES), dtype=np.float32)],
+        axis=0,
     )
 
     map_patch = None
@@ -67,4 +73,5 @@ def obs_tensors(
             if map_patch is not None
             else None
         ),
+        torch.as_tensor(vis, dtype=torch.float32, device=device)[None],
     )

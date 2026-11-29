@@ -72,21 +72,43 @@ def plot_training_curves(
     out_dir: str | os.PathLike,
     dpi: int = 220,
 ) -> list[Path]:
-    """Train/val loss curves for the learned predictors."""
-    fig, ax = plt.subplots(figsize=(6.5, 4.2))
+    """Train/val loss curves, plus validation ADE where a model reports it."""
+    has_ade = any(hist.get("val_ade_m") for hist in histories.values())
+    fig, axes = plt.subplots(
+        1, 2 if has_ade else 1,
+        figsize=(11.0 if has_ade else 6.5, 4.2),
+        squeeze=False,
+    )
+    ax = axes[0][0]
     for i, (name, hist) in enumerate(histories.items()):
         c = _color(name, i)
         ax.plot(hist["train"], color=c, label=f"{name} (train)")
         if hist.get("val"):
             ax.plot(hist["val"], color=c, linestyle="--", label=f"{name} (val)")
     ax.set_xlabel("epoch")
-    ax.set_ylabel("loss  (MSE for diffusion, NLL + KL for Trajectron++)")
+    ax.set_ylabel("loss  (MSE for diffusion, marginal NLL/step for Trajectron++)")
     # NLL can be negative, so a log axis would silently drop the useful part of
     # the Trajectron++ curve; symlog shows both signs.
     ax.set_yscale("symlog", linthresh=0.1)
-    ax.set_title("Training curves")
     ax.grid(alpha=0.3, which="both")
     ax.legend(fontsize=8)
+
+    if has_ade:
+        ax.set_title("Optimisation")
+        ax_ade = axes[0][1]
+        for i, (name, hist) in enumerate(histories.items()):
+            values = hist.get("val_ade_m")
+            if values:
+                ax_ade.plot(values, color=_color(name, i), marker="o", ms=2.5,
+                            label=name)
+        ax_ade.set_xlabel("epoch")
+        ax_ade.set_ylabel("best-of-K validation ADE (m)")
+        ax_ade.set_title("Validation accuracy")
+        ax_ade.grid(alpha=0.3)
+        ax_ade.legend(fontsize=8)
+        fig.suptitle("Training curves", y=1.02)
+    else:
+        ax.set_title("Training curves")
     return _save(fig, out_dir, "training_curves", dpi=dpi)
 
 
@@ -167,17 +189,27 @@ def plot_planner_comparison(
     colors = [_color(n, i) for i, n in enumerate(order)]
 
     panels = [
-        ("contact events (total)", [reports[n].n_collisions for n in order]),
-        ("cost J", [reports[n].mean_J for n in order]),
-        ("intrusion integral", [reports[n].mean_intrusion for n in order]),
-        ("travel time (s)", [reports[n].mean_travel_time for n in order]),
+        ("contact events (total)", [reports[n].n_collisions for n in order], None),
+        ("cost J", [reports[n].mean_J for n in order], "J"),
+        (
+            "intrusion integral",
+            [reports[n].mean_intrusion for n in order],
+            "intrusion_integral",
+        ),
+        (
+            "travel time (s)",
+            [reports[n].mean_travel_time for n in order],
+            "travel_time",
+        ),
         (
             "off-road integral (m·s)",
             [getattr(reports[n], "mean_offroad_integral", 0.0) for n in order],
+            None,
         ),
         (
-            "off-road time (s)",
-            [getattr(reports[n], "mean_offroad_time", 0.0) for n in order],
+            "blindspot time (s)",
+            [getattr(reports[n], "mean_blindspot_time", 0.0) for n in order],
+            "blindspot_time",
         ),
     ]
     fig, axes = plt.subplots(3, 2, figsize=(12.5, 10.5))
@@ -185,8 +217,13 @@ def plot_planner_comparison(
     # README table.
     short = [_short_label(n) for n in order]
     positions = range(len(order))
-    for ax, (title, values) in zip(axes.ravel(), panels):
-        ax.barh(positions, values, color=colors)
+    for ax, (title, values, attr) in zip(axes.ravel(), panels):
+        xerr = None
+        if attr is not None:
+            ci = np.array([reports[n].bootstrap_ci(attr) for n in order])
+            values_arr = np.asarray(values, dtype=float)
+            xerr = np.vstack([values_arr - ci[:, 0], ci[:, 1] - values_arr])
+        ax.barh(positions, values, color=colors, xerr=xerr, capsize=2)
         ax.set_title(title)
         ax.set_yticks(list(positions))
         ax.set_yticklabels(short, fontsize=8.5)

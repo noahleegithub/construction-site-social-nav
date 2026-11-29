@@ -7,11 +7,13 @@ and extended with the dynamic state needed by
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from construction_nav import config as C
+from construction_nav.perception import PerceptionProfile
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +86,17 @@ class Agent:
 
     # --- dynamic state -----------------------------------------------------
     speed: float = 0.0              # current linear velocity (m/s)
-    nominal_speed: float = C.HUMAN_SPEED_REF  # scale-resolved target speed (m/s)
+    nominal_speed: float = C.HUMAN_SPEED_REF  # per-agent cruise/max speed (m/s)
+    max_accel: float = math.inf     # per-agent acceleration limit (m/s^2)
+    # Time-varying pace: a multiplicative factor on the cruise speed, updated by
+    # an Ornstein-Uhlenbeck process while moving. Defaults disable it (CMOT).
+    speed_factor: float = 1.0
+    speed_factor_min: float = C.SPEED_FACTOR_MIN
+    speed_factor_theta: float = 0.0
+    speed_factor_sigma: float = 0.0
+    #: Static per-episode load and visibility profile (sampled at spawn).
+    carrying: bool = False
+    profile: PerceptionProfile | None = None
     omega: float = 0.0              # human turn rate (rad/s)
     steer: float = 0.0              # vehicle steering angle (rad)
     at_station: int = -1            # station the agent dwells at when working

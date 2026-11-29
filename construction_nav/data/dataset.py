@@ -26,6 +26,11 @@ class WindowDataset(TorchDataset):
             if data.map is not None
             else None
         )
+        self.visibility = (
+            torch.as_tensor(data.visibility, dtype=torch.float32)
+            if data.visibility is not None
+            else None
+        )
 
     def __len__(self) -> int:
         return int(self.hist.shape[0])
@@ -39,6 +44,8 @@ class WindowDataset(TorchDataset):
         }
         if self.map is not None:
             item["map"] = self.map[i]
+        if self.visibility is not None:
+            item["visibility"] = self.visibility[i]
         return item
 
 
@@ -69,4 +76,6 @@ def batch_to_tensors(batch: dict) -> dict:
     }
     if "map" in batch:
         out["map"] = batch["map"]
+    if "visibility" in batch:
+        out["visibility"] = batch["visibility"]
     return out

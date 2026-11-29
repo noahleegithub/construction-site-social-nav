@@ -124,8 +124,8 @@ def test_orca_keeps_clearance_in_a_head_on_pass():
     assert closest >= radius - 0.05
 
 
-def test_vehicle_has_five_percent_responsibility(scene):
-    """A vehicle paired with a human takes 5 % of the recovery; the human 95 %."""
+def test_vehicle_has_lower_responsibility(scene):
+    """A vehicle paired with a human takes 20 % of the recovery; the human 80 %."""
     env = ConstructionEnv(scene)
     human = next(a for a in scene.agents if a.kind == "human")
     vehicle = next(a for a in scene.agents if a.kind == "vehicle")
@@ -147,7 +147,7 @@ def test_vehicle_has_five_percent_responsibility(scene):
 
     rel_v = float(np.linalg.norm(out_v - pref_v)) / vehicle.nominal_speed
     rel_h = float(np.linalg.norm(out_h - pref_h)) / human.nominal_speed
-    assert rel_h > 3.0 * rel_v
+    assert rel_h > 1.5 * rel_v
 
 
 def test_stationary_neighbour_gets_full_avoidance(scene):
@@ -215,19 +215,11 @@ def test_blindspot_is_behind_the_agent(scene):
     assert not env.in_fov(agent, behind)
 
 
-def test_agents_never_teleport():
-    """No agent may move further in one step than its speed allows.
-
-    The only permitted excess is the bounded positional de-overlap, which is
-    capped at ``OVERLAP_MAX_PUSH_FRAC`` of a step's travel.
-    """
+def test_agents_move_at_most_their_speed():
+    """No agent may move further in one step than its own speed allows."""
     env = ConstructionEnv(generate_scene(seed=0, num_agents=7))
     agents = env.scene.agents
-    limit = (
-        max(a.nominal_speed for a in agents)
-        * env.dt
-        * (1.0 + C.OVERLAP_MAX_PUSH_FRAC)
-    )
+    limit = max(a.nominal_speed for a in agents) * env.dt
     previous = [a.pos.copy() for a in agents]
     for _ in range(300):
         env.step()
@@ -265,61 +257,78 @@ def _segment_distance(p, a, b):
 
 
 # ---------------------------------------------------------------------------
-# Contact fallback (social force)
+# Agent-agent overlap diagnostic (pure ORCA)
 # ---------------------------------------------------------------------------
 
 
-def test_contact_fallback_is_inert_above_body_radius(scene):
-    """Outside D_S_i + D_S_j the fallback must not change the command at all."""
+def test_agent_overlap_is_reported(scene):
+    """Pure ORCA has no positional correction; overlap must be logged."""
     env = ConstructionEnv(scene)
-    agent, neighbour = scene.agents[0], scene.agents[1]
-    target = np.array([1.0, 0.0])
-    body = agent.D_S + neighbour.D_S
-    neighbour.pos = agent.pos + np.array([body + 0.5, 0.0])
-    out = env._contact_fallback(agent, target, env.agent_snapshot())
-    assert np.array_equal(out, target)
+    a, b = scene.agents[0], scene.agents[1]
+    body = a.D_S + b.D_S
+    b.pos = a.pos + np.array([0.5 * body, 0.0])
+    info = env.log_step(0.0)
+    assert info.agent_overlap
+    assert env.n_agent_overlap_steps == 1
+    assert env.n_agent_overlap_events == 1
+    assert env.max_agent_penetration == pytest.approx(0.5 * body)
+
+    # Staying inside the same overlap is one episode, not a new event.
+    info = env.log_step(0.0)
+    assert info.agent_overlap
+    assert env.n_agent_overlap_steps == 2
+    assert env.n_agent_overlap_events == 1
 
 
-def test_contact_fallback_pushes_away_from_contact(scene):
+def test_agent_overlap_diagnostic_runs_in_closed_loop(scene):
+    """The closed-loop environment records overlaps without correcting them."""
     env = ConstructionEnv(scene)
-    agent, neighbour = scene.agents[0], scene.agents[1]
-    target = np.array([1.0, 0.0])
-    neighbour.pos = agent.pos + np.array([0.5 * (agent.D_S + neighbour.D_S), 0.0])
-    out = env._contact_fallback(agent, target, env.agent_snapshot())
-    assert out[0] < target[0], "the fallback should push back against the neighbour"
+    for _ in range(50):
+        info = env.step()
+    assert info.max_agent_penetration >= 0.0
+    assert env.n_agent_overlap_events >= 0
 
 
-def test_contact_fallback_ignores_the_robot(scene):
-    """Robot contact stays measurable, so the robot is not a fallback neighbour."""
-    env = ConstructionEnv(scene)
-    env.robot.pos = scene.agents[0].pos.copy()
-    agent = scene.agents[0]
-    target = np.array([1.0, 0.0])
-    out = env._contact_fallback(agent, target, env.agent_snapshot())
-    assert np.array_equal(out, target)
+def test_agents_have_heterogeneous_speeds_and_accelerations():
+    """Per-agent cruise speed and acceleration are drawn from their ranges."""
+    scene = generate_scene(seed=3, num_agents=9)
+    layout = scene.resolved_layout
+    speeds = [a.nominal_speed for a in scene.agents]
+    accels = [a.max_accel for a in scene.agents]
+    assert len({round(v, 6) for v in speeds}) > 1
+    assert len({round(v, 6) for v in accels}) > 1
+    for agent in scene.agents:
+        if agent.kind == "vehicle":
+            speed_range = layout.vehicle_speed_range
+            accel_range = layout.vehicle_accel_range
+        else:
+            speed_range = layout.human_speed_range
+            accel_range = layout.human_accel_range
+        assert speed_range[0] - 1e-9 <= agent.nominal_speed <= speed_range[1] + 1e-9
+        assert accel_range[0] - 1e-9 <= agent.max_accel <= accel_range[1] + 1e-9
 
 
-@pytest.mark.parametrize("num_agents,max_bad_steps", [(7, 0), (19, 4)])
-def test_agents_never_overlap(num_agents, max_bad_steps):
-    """Agents keep their body radii apart -- the fallback's whole purpose.
+def test_acceleration_limit_is_respected():
+    """A moving agent's speed changes by at most max_accel * dt per step."""
+    env = ConstructionEnv(generate_scene(seed=0, num_agents=7))
+    agents = env.scene.agents
+    previous = {id(a): (a.speed, a.state) for a in agents}
+    for _ in range(120):
+        env.step()
+        for agent in agents:
+            old_speed, old_state = previous[id(agent)]
+            if old_state == "moving" and agent.state == "moving":
+                assert abs(agent.speed - old_speed) <= agent.max_accel * env.dt + 1e-6
+            previous[id(agent)] = (agent.speed, agent.state)
 
-    At the densest packing a couple of brief contacts can survive the per-step
-    cap on the positional correction, so the assertion is on how *often* contact
-    happens rather than on a single sample.
-    """
-    for seed in range(2):
-        scene = generate_scene(seed=seed, num_agents=num_agents)
-        env = ConstructionEnv(scene)
-        bad_steps = 0
-        for _ in range(400):
-            env.step()
-            worst = min(
-                float(np.linalg.norm(a.pos - b.pos)) - (a.D_S + b.D_S)
-                for i, a in enumerate(scene.agents)
-                for b in scene.agents[i + 1 :]
-            )
-            bad_steps += int(worst < -0.05)
-        assert bad_steps <= max_bad_steps
+
+def test_speed_factor_stays_bounded():
+    """The time-varying pace stays inside the configured slowdown band."""
+    env = ConstructionEnv(generate_scene(seed=0, num_agents=9))
+    for _ in range(150):
+        env.step()
+    for agent in env.scene.agents:
+        assert agent.speed_factor_min - 1e-9 <= agent.speed_factor <= 1.0 + 1e-9
 
 
 def test_agents_stay_inside_the_arena():

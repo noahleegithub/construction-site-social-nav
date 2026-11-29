@@ -38,6 +38,7 @@ from construction_nav.render import (
     draw_fov_cone,
     draw_hazard_field,
     draw_highway,
+    draw_occluders,
     draw_robot_goal,
     draw_workstations,
 )
@@ -115,6 +116,7 @@ def draw_layer(ax, scene, layer: int) -> None:
         for agent in scene.agents:
             draw_fov_cone(ax, agent, layout.fov_range)
             draw_blindspot(ax, agent, layout.blind_range)
+            draw_occluders(ax, agent)
         scale = body_scale(scene)
         for agent in scene.agents:
             draw_agent(ax, agent, scale=scale)

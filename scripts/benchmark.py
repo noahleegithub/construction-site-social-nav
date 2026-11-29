@@ -80,7 +80,8 @@ def _predictors(agents: int, checkpoints: Path, args, retrain: bool, log=print):
         t_model, _th = train_trajectron(
             train, val, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
             n_modes=args.trajectron_modes, seed=args.seed,
-            d_model=args.d_model, n_layers=args.layers, patience=args.patience,
+            d_model=args.d_model, n_layers=args.layers,
+            patience=args.trajectron_patience,
         )
         trajectron = TrajectronPredictor(t_model)
         save_trajectron(trajectron_ckpt, trajectron)
@@ -105,12 +106,16 @@ def main() -> None:
     parser.add_argument("--val-scenes", type=int, default=6)
     parser.add_argument("--test-scenes", type=int, default=8)
     parser.add_argument("--eval-stride", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--layers", type=int, default=2)
-    parser.add_argument("--patience", type=int, default=20)
+    parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument(
+        "--trajectron-patience", type=int, default=6,
+        help="early-stopping patience for Trajectron++",
+    )
     parser.add_argument("--modes", type=int, default=6)
     parser.add_argument("--trajectron-modes", type=int, default=20)
     parser.add_argument("--diffusion-steps", type=int, default=100)

@@ -29,11 +29,14 @@ Development proceeds in three vertical slices. **All three are complete**:
 - Scale-invariant worksite generator (graph, workstations, 5–19 agents).
 - Heterogeneous closed-loop simulation (unicycle humans, bicycle vehicles,
   working/moving state machine, ORCA reciprocal avoidance, FOV/blindspot sensing).
+- **Per-agent visibility profiles**: humans carrying loads, randomized
+  attentiveness and blind geometry, a continuous `V(r,θ)` field, and a
+  directional 2-D BEV RDF (`perception.py`).
 - Metrics: ADE / FDE (Eq. 1), barrier terms `h_S`/`h_C` (Eq. 2), cost `J` (Eq. 3).
 - Predictors: **constant velocity**, a **reduced Trajectron++** (RNN + discrete
-  CVAE, Gaussian-NLL decoder, 20 modes), and a **MotionDiffuser-style conditional
-  diffusion** model with a standardised CV residual, both jointly over all agents
-  *and* the robot.
+  latent, bivariate-Gaussian decoder, 20 modes, trained on its deployed prior
+  mixture), and a **MotionDiffuser-style conditional diffusion** model with a
+  standardised CV residual, both jointly over all agents *and* the robot.
 - **Joint predictor + planner** with multimodal prediction, safety constraints
   projected **inside reverse diffusion**, a per-type `D_S`/`D_C` mode-mass-gated
   hard-constraint filter, targeted escape manoeuvres, and the `oracle`
@@ -77,13 +80,19 @@ python -m construction_nav trial --seed 0 --agents 7 --planner joint --animate
 python -m construction_nav predictions --seed 0
 
 # Train the learned predictors and plot their training curves
-python scripts/train.py --agents 7 --epochs 80
+python scripts/train.py --agents 7 --epochs 40
 
 # Benchmark ADE/FDE vs horizon H and agent count M (writes figures/benchmark*.png)
-python scripts/benchmark.py --agents 5 7 9 --epochs 80
+python scripts/benchmark.py --agents 5 7 9 --epochs 40
 
 # Evaluate the planners: comparison, lambda_1 sweep, failure cases
-python scripts/evaluate_planners.py --agents 7 --trials 16
+python scripts/evaluate_planners.py --agents 7 --trials 32
+
+# Planner ablations: mode count, blindspot weight, off-road weight
+python scripts/planner_ablations.py --agents 7 --trials 16
+
+# Directional blindspot RDF figure
+python scripts/make_rdf.py --scenes 12 --agents 9
 
 # Social-navigation demos on the Robotarium (--planner joint for the learned policy)
 python -m construction_nav robotarium --agents 5 --planner joint --seeds 24 --json figures/robotarium_demo.json
@@ -108,18 +117,21 @@ A worksite is generated from a seed by `generate_scene`:
   spans the site instead of a thin annulus. Human corridors are narrow (3 m at
   60 m scale), vehicle corridors wide (9 m), and mesh corridors shared. The
   number of workstations grows with the agent count so every agent gets its own
-  start station; when two agents share a destination they take berths either
-  side of its spoke, still inside the corridor, so nobody stacks or steps off
-  the walkable area.
+  start station plus three human stations reserved for the robot (its start and
+  two goals); agents never start or settle at a reserved station. When two
+  agents share a destination they take berths either side of its spoke, still
+  inside the corridor, so nobody stacks or steps off the walkable area.
 - **Agents** — `5 <= M <= 19` (6–20 entities including the robot), each holding
   two same-kind workstations and cycling `working -> moving -> working`. Humans
   are unicycles (`v`, `omega`); vehicles are bicycles (`v`, `delta`,
-  `omega = v tan(delta) / L`).
+  `omega = v tan(delta) / L`). Each agent has its own sampled cruise speed,
+  acceleration limit and time-varying pace factor.
 - **Robot** — a unicycle that visits **two goals per trial**: the farthest-apart
   pair of human workstations, then the workstation farthest from that first goal
   (excluding the start, so the second leg crosses the site instead of retracing
-  the first). Trials run until both are visited, which gives the crowd time to
-  produce genuine interactions.
+  the first). Those stations are reserved from agent destinations, so the robot
+  is not permanently blocked by a worker standing on its goal. Trials run until
+  both are visited, which gives the crowd time to produce genuine interactions.
 
 ### Scale invariance
 
@@ -136,13 +148,23 @@ and the hardware-scale Robotarium demos.
 | Quantity | Humans | Vehicles |
 |---|---|---|
 | Model | unicycle | bicycle (`omega = v tan(delta)/L`) |
-| Nominal speed | 1.4 m/s | 1.0 m/s |
+| Cruise speed (sampled per agent) | 0.9–1.9 m/s | 0.6–1.4 m/s |
+| Acceleration limit (sampled) | 0.5–2.0 m/s² | 0.3–0.9 m/s² |
 | Turn limit | 120 deg/s | 30 deg steering |
 | Collision radius `D_S` | 0.4 m | 1.5 m |
 | Safety radius `D_C` | 1.2 m | 3.0 m |
 
 (Radii/speeds at the 60 m reference scale; all scale linearly with the arena.
 Site vehicles are deliberately slower than people.)
+
+Each agent samples its own cruise speed and acceleration limit from those
+ranges at spawn, so a scene is heterogeneous rather than one speed per kind. A
+multiplicative pace factor `g` follows an Ornstein–Uhlenbeck process while the
+agent is moving (`g` is clipped to `[0.6, 1.0]` and resets to a new trip-level
+value at each station departure), and the desired speed is approached through
+the acceleration limit rather than applied instantaneously. The factor only
+slows an agent below its cruise speed, so `nominal_speed` remains the hard cap
+used by ORCA.
 
 Agents follow their route by pure pursuit, then project the preferred velocity
 through **ORCA** (optimal reciprocal collision avoidance). Every agent builds
@@ -152,13 +174,14 @@ enumeration of the feasible polygon's vertices.
 
 How the recovery vector is split:
 
-- **Vehicles take 5 %** against a human, so the human does the other 95 %:
-  everyone yields to vehicles. Like kinds split 50/50.
+- **Vehicles take 20 %** against a human, so the human does the other 80 %:
+  everyone still yields to vehicles. Like kinds split 50/50.
 - **A stationary neighbour** (e.g. someone working at a station) cannot
   reciprocate at all, so the moving agent takes the whole recovery — otherwise a
-  5 %-responsibility vehicle would drive straight through a parked worker.
-- **The robot** is treated as a human for this split, and only joins a human's
-  constraint set when it is inside that human's field of view.
+  20 %-responsibility vehicle would drive straight through a parked worker.
+- **The robot** is treated as a human for this split, and joins a human's
+  constraint set scaled by that human's **visibility** of the robot: the FOV
+  cone, the blind sector, the load profile and the sampled attentiveness.
 
 Three details make ORCA work with nonholonomic bodies:
 
@@ -175,34 +198,66 @@ Three details make ORCA work with nonholonomic bodies:
   travel.
 
 **Humans yield to the robot when it is inside their field of view; vehicles hold
-their path** (Section 3), while every agent carries a rear *blindspot* cone.
-Vehicle corridors are wide (9 m) and mesh corridors shared.
+their path** (Section 3). Every agent carries a direction-dependent blindspot:
+a near blind cutoff in the forward sector, a larger one behind, an angular
+visibility factor, and a handoff trough. Profiles are sampled per agent.
 
 | Quantity | Value (60 m reference) |
 |---|---|
 | ORCA time horizon | 4.0 s (not scaled) |
 | Neighbour radius | 6 m |
 | Combined radius | `max(D_S_i, D_S_j) + 0.35 m` |
-| Responsibility | vehicle 5 % / human 95 %; like kinds 50/50; 100 % vs a stationary neighbour |
+| Responsibility | vehicle 20 % / human 80 %; like kinds 50/50; 100 % vs a stationary neighbour |
 
-### Contact fallback
+### Blindspot / visibility model
 
-ORCA reasons in velocity space and can still let a pair drift into contact: a
-vehicle with a 4.3 m turning circle, or two agents converging on one berth. Below
-the *body* radius `D_S_i + D_S_j` an exponential social force is added on top of
-the ORCA velocity, and any residual overlap is resolved positionally.
+Each human/vehicle gets a `PerceptionProfile` drawn at spawn:
 
-- The band is widened by the distance the pair would cover in one step
-  (`||v_rel|| dt`), so the force fires when contact is *imminent* -- a strictly
-  reactive force switches on a step too late at `dt = 0.5 s`.
-- The force is zero above the band, so ordinary navigation stays pure ORCA.
-- A stationary neighbour gets the whole correction; moving pairs split it.
-- The positional sweep is capped at `OVERLAP_MAX_PUSH_FRAC` (50 %) of a step's
-  travel, so recovery from a deep overlap is spread over a few steps instead of
-  teleporting.
-- **The robot is deliberately excluded** from both the force and the sweep:
-  robot-to-person contact is the quantity under evaluation, and suppressing it
-  would make the collision metric vacuous.
+- humans may carry a load (`P = 0.35`), which widens the blind half-angle
+  (40° -> 60° base) and pushes the occluded cutoff from 2.6 m to 3.4 m;
+- vehicles use an 80° base blind sector with a 4.0 m occluded cutoff;
+- attentiveness is sampled per agent (`~0.35-1.0`), scales the whole visibility
+  field, and therefore also the share a human takes in ORCA;
+- blind half-angle, open/occluded cutoffs, residual visibility and trough
+  parameters receive per-agent jitter;
+- vehicles get a **bonnet occluder** (25–35° wide, 2.6–3.2 m ahead) and carrying
+  humans get an **offset load occluder** (20–40° wide, 2.2–3.0 m ahead). They are
+  range-limited, so visibility recovers beyond the occluder.
+
+The continuous field is
+
+```text
+V(r, θ) = attentiveness · A(θ) · H(r − r_blind(θ)) · T(r)
+          · Π_s [1 − depth_s · S_s(r, θ)]
+```
+
+where each `S_s` is a smooth angular/radial window. Occluders compose
+multiplicatively, so overlapping bonnet/load sectors deepen the blind region.
+
+The learned predictors receive the analytic scalars `(r/R, sin θ, cos θ, V,
+r_blind/R, in_blind, attentiveness, carrying, blind_half/π, r_occluded/R)`.
+The first pass gives the predictor the sampled **oracle profile**; the
+deployable version would see only carrying/geometry or infer attentiveness.
+The planner adds a predicted-blindspot exposure term (`lambda_blind = 0.5`),
+using each forecast mode's future heading. The RDF figure is
+`figures/rdf_visibility.png` (`python scripts/make_rdf.py`).
+
+### Agent motion is ORCA-only
+
+Agents avoid one another with **pure ORCA reciprocity** — there is no social-force
+layer and no positional de-overlap correction. ORCA is a continuous-time velocity
+guarantee, so at `dt = 0.5 s` a pair can briefly touch or overlap in dense scenes
+(a vehicle with a 4.3 m turning circle, two agents converging on one berth, or a
+head-on deadlock). That is measured, not corrected:
+
+- `ConstructionEnv.n_agent_overlap_steps`, `n_agent_overlap_events`, and
+  `max_agent_penetration` record every agent–agent body overlap; the trial harness
+  reports the per-trial means in `figures/planner_eval.json`.
+- `M = 19` is a deliberate stress case: pure ORCA leaves the most overlap there.
+  The benchmark uses `M = 5, 7, 9`; the dense result is reported rather than hidden.
+- **The robot is excluded from any agent-side correction** (there is none); its
+  contacts with agents are the quantity under evaluation, so they are never
+  suppressed.
 - Agents are clamped to the arena each step. Without a wall they could be nudged
   out and then drift, and any later correction would snap them home from metres
   away.
@@ -277,14 +332,18 @@ early stopping on the validation loss.
 
 ### Reduced Trajectron++ (`predict/trajectron.py`)
 
-An in-repo, much smaller Trajectron++: the same joint encoder, a **discrete
-conditional VAE** (categorical latent over interaction modes) and a per-entity
-decoder. The decoder emits a **bivariate Gaussian** per future step and is trained
-with the paper's Gaussian negative log-likelihood plus categorical KL; the
-Gumbel-Softmax temperature and KL weight are annealed. Futures are standardised
-to unit variance and the model uses 20 modes, matching the paper's best-of-20
-evaluation protocol. Inference returns one trajectory per mode with the prior's
-mode probabilities as weights.
+An in-repo, much smaller Trajectron++-style predictor: the same joint encoder, a
+**discrete latent** over interaction modes, and a per-entity decoder that emits a
+**bivariate Gaussian** per future step. The deployed predictor is the prior
+mixture `p(y|h) = sum_k p(z_k|h) p(y|h,z_k)`, so training optimises that exact
+marginal likelihood over the 20 modes; the Gaussian variance has a floor to stop
+the NLL being bought with over-confidence. The posterior encoder is retained for
+an ablation, but not used for the deployed model, because training on
+`q(z|history, future)` leaks the future and leaves the prior modes uncalibrated.
+Validation and early stopping use the same marginal NLL plus best-of-K ADE, so
+the reported curve is the model that `predict()` actually deploys. Futures are
+standardised to unit variance; inference returns one trajectory per mode with the
+prior's mode probabilities as weights.
 
 ## Planner: joint predictor + planner
 
@@ -378,111 +437,152 @@ Representative numbers (held-out test scenes, best-of-`K`, metres, `M = 7`):
 
 | model | ADE `H=1` | ADE `H=4` | ADE `H=16` | FDE `H=16` |
 |---|---|---|---|---|
-| constant velocity | **0.05** | 0.18 | 1.15 | 2.79 |
-| trajectron++ (reduced) | 0.21 | 0.53 | 1.77 | 3.49 |
-| diffusion (`K=6`) | **0.05** | **0.13** | **0.74** | **1.79** |
+| constant velocity | 0.06 | 0.19 | 1.13 | 2.66 |
+| trajectron++ (reduced) | 0.19 | 0.40 | 1.27 | 2.46 |
+| diffusion (`K=6`) | **0.06** | **0.13** | **0.73** | **1.72** |
 
-The diffusion model now ties constant velocity at `H=1` and beats it at every
-longer horizon for every `M` tested: at `H=16` it is about 35% lower in ADE/FDE
-(`M=5`: 0.73/1.75 vs 1.13/2.72; `M=9`: 0.73/1.73 vs 1.13/2.73). The reduced
-Trajectron++ improves substantially at short horizons with the Gaussian-NLL
-objective, but remains behind constant velocity at `H=8` and `H=16`; it is kept as
-a like-for-like multimodal baseline, not as a state-of-the-art result. The
-earlier failure of both learned models at long horizons was dominated by
-target-scale and mode-collapse issues, not by the joint architecture itself.
+The diffusion model is the best aggregate predictor: at `H=16` it is about
+33–35% lower than constant velocity across the tested crowd densities (`M=5`:
+0.63/1.49 vs 0.95/2.24; `M=9`: 0.73/1.71 vs 1.09/2.59). The reduced
+Trajectron++ is close to constant velocity in aggregate and strong on turns,
+starts and stops. It is kept as a like-for-like multimodal baseline, not as a
+state-of-the-art result.
 
 `scripts/stratified_eval.py` breaks the aggregate ADE down by manoeuvre. On eight
 held-out seeds (`M=7`, best-of-`K`, metres):
 
 | subset | `H=8` CV | `H=8` diffusion | `H=8` Trajectron++ | `H=16` CV | `H=16` diffusion | `H=16` Trajectron++ |
 |---|---|---|---|---|---|---|
-| all | 0.49 | **0.31** | 0.63 | 1.31 | **0.78** | 1.10 |
-| straight | 0.24 | **0.19** | 0.95 | 0.73 | **0.48** | 1.54 |
-| turn | 1.83 | **1.48** | **1.15** | 3.36 | 2.36 | **1.98** |
-| static | 0.50 | **0.23** | **0.20** | 1.28 | 0.64 | **0.53** |
-| start | 1.10 | **0.90** | **0.60** | 1.96 | 1.48 | **1.08** |
+| all | 0.47 | **0.29** | 0.51 | 1.23 | **0.77** | 0.98 |
+| straight | 0.33 | **0.24** | 0.74 | 0.83 | **0.59** | 1.25 |
+| turn | 1.90 | 1.46 | **1.12** | 3.67 | 2.63 | **2.19** |
+| static | 0.39 | **0.16** | 0.18 | 1.05 | **0.54** | 0.52 |
+| start | 0.86 | 0.69 | **0.54** | 1.66 | 1.26 | **0.98** |
+| stop | 3.11 | 2.30 | **0.45** | 5.83 | 3.76 | **0.68** |
+| interaction | 1.33 | **0.82** | 0.85 | 3.26 | **2.35** | 2.48 |
 
 The diffusion model's advantage is not confined to turns: it also reduces the
-short-horizon error on straight and static windows, which was the failure mode
-before target scaling. Trajectron++ is strongest on turns and starts (where its
-20 modes help) but pays for it on straight windows. The corresponding chart is
-`figures/stratified_eval.png`.
+short-horizon error on straight and static windows. Trajectron++ is strongest on
+turns, starts and stops (where its 20 modes help) but pays for it on straight
+windows. The corresponding chart is `figures/stratified_eval.png`.
 
 ### Planner evaluation
 
 `scripts/evaluate_planners.py` runs the checkpoint-free planners and the learned
-planners on the same randomized sites (out-of-sample seeds 100-115, `M = 7`, two
-goals per trial) and reports Eq. (3). 16 trials each:
+planners on the same randomized sites (out-of-sample seeds 100-131, `M = 7`, two
+goals per trial) and reports Eq. (3). 32 trials each; the bars in
+`planner_comparison.png` carry bootstrap 95% confidence intervals:
 
-| planner | prediction | role | success | contact events | (steps) | `J` | travel (s) | intrusion |
-|---|---|---|---|---|---|---|---|---|
-| Path following | none | floor, not counted as a baseline | 100% | 11 | 24 | 91.81 | 82.2 | 8.36 |
-| **ORCA** | none | **baseline** | 100% | **1** | 2 | 97.81 | 85.1 | 7.99 |
-| ORCA + Constant Velocity forecasting | constant velocity | isolation control: prediction inside a fixed reactive planner | 100% | **1** | 2 | 97.23 | 85.2 | 6.42 |
-| fixed-radius avoidance + perfect trajectory forecasting | perfect | reference: perfect knowledge, cheapest controller | 100% | **0** | 0 | 106.04 | 86.1 | 4.11 |
-| MPC + perfect trajectory forecasting | perfect | Eq. (3) upper bound on the same controller as the learned rows | 100% | **0** | 0 | 107.04 | 92.6 | 4.97 |
-| joint planner (constant velocity) | constant velocity | learned controller with a kinematic forecast | 100% | 4 | 7 | 116.79 | 97.0 | 7.63 |
-| **joint planner (diffusion)** | diffusion | **learned planner** | 100% | **2** | **2** | **106.97** | 92.3 | **5.13** |
-| joint planner (Trajectron++) | Trajectron++ | second learned predictor | 100% | 4 | 27 | 123.16 | 97.2 | 15.14 |
-| joint planner (diffusion + safety diffusion) | diffusion | safety projected inside reverse diffusion | 100% | 3 | 3 | 106.70 | 92.1 | 4.88 |
+| planner | prediction | role | success | contact events | (steps) | `J` | travel (s) | intrusion | blindspot (s) |
+|---|---|---|---|---|---|---|---|---|---|
+| Path following | none | floor, not counted as a baseline | 100% | 10 | 28 | 91.35 | 83.9 | 5.78 | 4.2 |
+| **ORCA** | none | **baseline** | 100% | **0** | 0 | **90.81** | 84.3 | 4.89 | 4.5 |
+| ORCA + Constant Velocity forecasting | constant velocity | isolation control: prediction inside a fixed reactive planner | 100% | **0** | 0 | 90.75 | 84.7 | 4.34 | 4.7 |
+| fixed-radius avoidance + perfect trajectory forecasting | perfect | reference: perfect knowledge, cheapest controller | 100% | 0 | 0 | 97.50 | 89.3 | 5.87 | 6.0 |
+| MPC + perfect trajectory forecasting | perfect | Eq. (3) upper bound on the same controller as the learned rows | 100% | 1 | 36 | 108.34 | 91.4 | 6.94 | 4.0 |
+| joint planner (constant velocity) | constant velocity | learned controller with a kinematic forecast | 100% | 3 | 46 | 110.60 | 91.7 | 8.46 | 4.0 |
+| **joint planner (diffusion)** | diffusion | **learned planner** | 100% | **3** | **47** | **110.76** | 91.8 | 8.53 | 3.9 |
+| joint planner (Trajectron++) | Trajectron++ | second learned predictor | 100% | 1 | 4 | 101.74 | 90.4 | 1.91 | 3.4 |
+| joint planner (diffusion + safety diffusion) | diffusion | safety projected inside reverse diffusion | 100% | 3 | 46 | 110.63 | 91.7 | 8.48 | 3.8 |
 
 The first five rows are checkpoint-free; the last four use the learned models.
 Every planner reaches both goals, so the differences are in safety and cost.
-Off-road integrals (m·s, `lambda_3 = 2`) are 0.61 (path following), 2.34 (ORCA),
-4.04 (MPC oracle), 4.34 (joint diffusion) and 7.92 (fixed-radius oracle): the
+Off-road integrals (m·s, `lambda_3 = 2`) are 0.82 (path following), 0.81 (ORCA),
+1.18 (fixed-radius oracle), 4.62 (MPC oracle), and 4.79 (joint diffusion): the
 learned planner stays close to the MPC oracle on road compliance, and the
-off-road term contributes about 8.7 to its `J`.
+off-road term contributes about 9.6 to its `J`.
 
 `contact events` counts one incident per agent per contact episode -- an agent
 held inside the hard radius for ten consecutive steps contributes one event, not
 ten. `(steps)` is the number of 0.5 s control steps in which *any* agent was
 inside its hard radius; the ratio of the two is the mean duration of an incident.
 The hard radius is the agent's `D_S` (0.4 m human, 1.5 m vehicle), measured
-centre-to-centre from the robot.
+centre-to-centre from the robot. Agent-agent overlap is separate from robot
+contact and is reported in `planner_eval.json`
+(`mean_agent_overlap_steps`, `mean_max_agent_penetration`); pure ORCA cannot
+prevent it in dense scenes. The `blindspot (s)` column is the mean time the robot
+spent inside any agent's rear blind sector or a front bonnet/load occluder.
 
-Running the agents' own policy already cuts contact events from 11 to 1, for ~3 s
-of extra travel over doing nothing: the crowd absorbs the robot rather than the
-robot avoiding the crowd. Giving ORCA a *predicted* state in addition to the
-current one turns "does not collide" into "keeps its distance" (intrusion
-7.99 -> 6.42, `J` down).
+Pure-ORCA agents are less deferential than before: vehicles take 20 % of the
+recovery, and humans take only the share their visibility and attentiveness
+allow. ORCA remains the cheapest planner at `J = 90.81`, but it respects only the
+instantaneous snapshot. The Trajectron++ planner is now the strongest learned row
+(`101.74`, intrusion `1.91`, 1 contact); the perfect-knowledge MPC row is
+`108.34` / `6.94` / 1 contact, and the diffusion planner is `110.76` / `8.53` / 3
+contacts. The diffusion planner’s V-based blindspot cost is not helping on these
+scenes; the safety-diffusion variant only marginally improves it
+(`110.63` / `8.48`). This is a real regression in the planner result, not a
+rounding difference.
 
-The learned diffusion planner is the main result. It matches the perfect-knowledge
-MPC row on cost (`106.97` vs `107.04`) and intrusion (`5.13` vs `4.97`), while
-using only its own forecast; it has two one-step contacts versus zero for the
-oracle. It trades about 7.2 s of travel relative to ORCA for a much lower
-intrusion integral (`5.13` vs `7.99`); ORCA is still cheaper in `J` because it is
-faster, not because it is safer. The joint CV row is slower and less safe than
-diffusion, and the reduced Trajectron++ remains the weakest learned planner,
-consistent with its open-loop forecast.
+**Hypothesis outcome.** The original expectation was that the diffusion planners
+would be the best learned planners, second only to MPC + oracle. The evaluation
+does not support that on these harder scenes: Trajectron++ is the strongest
+learned planner, diffusion is roughly tied with the CV planner, and even the
+perfect-knowledge MPC row is worse than Trajectron++ on `J`. The ablation shows
+that mode count and `lambda_blind` are not the cause; the dominant term is
+off-road exposure, and the diffusion/MPC rows take costly detours under the
+current scoring. This should be treated as a negative result for the original
+hypothesis, not as a small numerical difference.
 
-The two diffusion contacts are one-step grazes: a worker steps into the robot
-from outside its own field of view while the robot is already stopped. The
-planner cannot step out of a person's space within the same 0.5 s step. The
-targeted turn-in-place/wide-arc escape candidates and mode-mass-gated hard check
-removed the earlier long lingering contact (seed 102), which previously produced
-76 of 84 contact steps. The safety-diffusion variant is slightly cheaper and has
-a slightly lower intrusion but one more short contact, so projecting the robot
-row inside reverse diffusion is not uniformly better in closed loop.
-
-The 32-seed failure scan (seeds 100-131, beyond the 16 comparison seeds) still
-reaches every goal. Its hardest case is seed 126: one 17-step contact and a 361
-intrusion integral, where the robot follows a dense corridor; seeds 112, 115 and
-118 are one-step grazes. `figures/failure_cases.png` shows the four.
+The 32-seed failure scan (seeds 100-131) still reaches every goal. Its hardest
+case is seed 108: one contact and a 193 intrusion integral; seeds 118, 116 and
+117 are shorter contacts or contact-free hard cases. `figures/failure_cases.png`
+shows the four.
 
 The **predictor-quality ablation** is the four joint rows against the two
-perfect-knowledge rows: better forecasts produce lower cost and fewer contact
-steps. The **planner ablation** is MPC + perfect forecasting versus the learned
-rows.
+perfect-knowledge rows: better forecasts produce lower cost and lower intrusion.
+The **planner ablation** is MPC + perfect forecasting versus the learned rows.
 
-Sweeping `lambda_1` (diffusion planner, 16 seeds, diffusion sampling seeded per
-trial) makes the trade-off explicit. With the reactive guard, `lambda_1 = 0.5`
-minimises `J` (103.03) at intrusion 4.32 and 2 contacts; raising it to `5` cuts
-intrusion to 1.73 and removes the remaining contacts, at `J = 108.75` and 95.0 s
-travel. The default `lambda_1 = 1` sits between them (106.97, 5.13, 2 contacts).
-Without the guard the same qualitative trend appears, with slightly lower `J` at
-moderate `lambda_1`, but the contact count is not monotone; the guard is a modest
-safety margin rather than a free improvement. The sweep is reproducible because the diffusion sampler is
-seeded from the trial seed.
+Sweeping `lambda_1` (diffusion planner, 32 seeds, diffusion sampling seeded per
+trial) is **not monotone** after the V-based blindspot cost was added. With the
+reactive guard, `J` is `109.35` at `lambda_1 = 0` (intrusion `8.70`), `103.60` at
+`0.5` (intrusion `3.08`), `110.76` at `1.0` (intrusion `8.53`) and rises to
+`113.61` at `5.0`. Without the guard the range is `102.07-106.51`. The default
+`lambda_1 = 1` is not the best setting on these scenes; this needs tuning rather
+than being presented as a clean trade-off.
+
+### Planner ablations
+
+`scripts/planner_ablations.py` runs the same 16 hard seeds (100–115) across
+mode count, `lambda_blind` and `lambda_offroad`. The short labels are
+`d6/d20` = diffusion `K=6/20`, `t20` = Trajectron `K=20`, `lb` = `lambda_blind`,
+`lo` = `lambda_offroad`:
+
+| config | J | travel | intrusion | off-road | contacts |
+|---|---:|---:|---:|---:|---:|
+| ORCA | **90.67** | 84.8 | 4.72 | 0.60 | 0 |
+| fixed-radius oracle | 99.34 | 90.0 | 6.84 | 1.23 | 0 |
+| t20 lb=0.5 | 101.93 | 91.6 | **1.15** | 4.42 | 0 |
+| t20 lb=0 | 102.17 | 91.7 | 1.13 | 4.51 | 0 |
+| d6 lb=0 lo=0 | 107.11 | 91.0 | 14.89 | 29.54 | 1 |
+| d6 lb=0.5 lo=0 | 107.15 | 91.0 | 14.90 | 29.72 | 1 |
+| CV lb=0 lo=0 | 107.34 | 91.1 | 14.97 | 29.78 | 1 |
+| d20 lb=0 lo=0 | 107.18 | 91.0 | 14.94 | 28.37 | 1 |
+| d20 lb=0.5 lo=0 | 107.82 | 91.1 | 15.40 | 28.49 | 1 |
+| MPC oracle lb=0.5 | 116.21 | 93.8 | 12.45 | 4.27 | 1 |
+| CV lb=0 lo=2 | 116.42 | 93.7 | 12.47 | 4.40 | 1 |
+| d6 lb=0 lo=2 | 116.70 | 93.8 | 12.59 | 4.46 | 1 |
+| d20 lb=0.5 lo=2 | 116.80 | 93.8 | 12.51 | 4.58 | 1 |
+
+Three things are visible:
+
+- **`lambda_offroad` dominates the ranking.** Setting it to zero drops `J` by
+  about 9 points, but the off-road integral explodes from ~4.5 to ~29 m·s, so
+  the “improvement” is just unpriced road departure. With `lambda_offroad = 2`
+  the learned planners all sit near 116, while ORCA stays at 90.7.
+- **Mode count is not the explanation.** `K=6` and `K=20` are within 0.2 J and
+  0.1 intrusion of each other; `lambda_blind` 0 vs 0.5 is similarly small. The
+  earlier “more modes is better” hypothesis is not supported on these seeds.
+- **Trajectron++ is the real outlier.** It reaches intrusion ~1.1 with no
+  contacts at ~102 J, while CV/diffusion sit at ~15 intrusion and 1 contact on
+  the same seeds. Predictor quality matters for the controller; diffusion’s
+  forecasts are not giving the candidate scorer a good enough safety signal on
+  these hard seeds.
+
+The corresponding figure is `figures/planner_ablations.png`; the JSON keeps
+per-planner chosen-manoeuvre counts (`route`, `slow`, `offset`, `stop`,
+`escape_turn`, `escape_arc`) to show whether a high cost comes from route
+following or defensive detours.
 
 ## Robotarium
 
@@ -579,11 +679,20 @@ yet a hardware target because it needs PyTorch and a checkpoint.
 - `trial.{png,pdf,gif}` — closed-loop trial paths / animation (planned route,
   executed path, two goals). Regenerate with
   `python scripts/make_figures.py --planner orca --animate`.
+- `simulation_heterogeneity.gif` — M=9 ORCA scene showing per-agent cruise
+  speeds, acceleration limits and the time-varying pace factor. Regenerate with
+  `python scripts/make_heterogeneity_gif.py`.
+- `rdf_visibility.{png,pdf}` — directional 2-D BEV blindspot RDF, per kind/load
+  class. The forward-sector curves show the bonnet/load notch and recovery beyond
+  `r_max`. Regenerate with `python scripts/make_rdf.py`.
 - `benchmark_horizon.{png,pdf}` — ADE/FDE vs horizon for every model.
 - `benchmark_agents.{png,pdf}` — ADE/FDE vs agent count `M`.
-- `training_curves.{png,pdf}` — diffusion and Trajectron++ loss curves.
+- `training_curves.{png,pdf}` — diffusion and Trajectron++ loss curves, plus
+  Trajectron++ best-of-K validation ADE.
 - `planner_comparison.{png,pdf}` — success, cost `J`, intrusion, travel time.
 - `lambda_sweep.{png,pdf}` — cost / intrusion / travel time vs `lambda_1`.
+- `planner_ablations.{png,pdf}` — mode count, `lambda_blind` and
+  `lambda_offroad` ablation with chosen-manoeuvre counts.
 - `failure_cases.{png,pdf}` — failure / hard cases for the joint planner.
 - `demo_*.{png,pdf,gif}` — Robotarium social-navigation cases.
 - `cmot_<id>.gif` and `cmot_<id>_tracks.png` — annotated real-world CMOT clip
@@ -749,6 +858,7 @@ construction_nav/
   render_trials.py  trajectory plots and metric charts
   render_metrics.py benchmark / planner charts and training curves
   render_predictions.py  MotionDiffuser-style schematics
+  perception.py     direction-dependent 2-D BEV visibility / blindspot RDF
   data/             rollout dataset generation + torch Dataset wrappers
   predict/          predictor interface, constant velocity, diffusion, Trajectron++
   planner/          planner interface, fixed-radius baseline, joint planner
@@ -788,8 +898,11 @@ Implementation is complete across the three vertical slices. Natural next steps:
   and the spawn clearances become soft (never below `D_S`).
 - The 0.5 s timestep is coarse relative to agent speed, and slow vehicles turn
   sluggishly (a 1 m/s bicycle with a 2.5 m wheelbase has a 4.3 m minimum turning
-  radius). ORCA's 0.35 m margin absorbs the step at the reference scale; a rare
-  brief overlap between two vehicles is still possible at `M = 19`.
+  radius). ORCA's 0.35 m margin absorbs the step at the reference scale; brief
+  agent–agent touching or overlap is still possible, especially at `M = 19`.
+  Because agent motion is now pure ORCA (no social-force or positional
+  correction), these overlaps are reported by `n_agent_overlap_steps`,
+  `n_agent_overlap_events`, and `max_agent_penetration` rather than removed.
 - ORCA is solved in velocity space and then projected onto the unicycle/bicycle
   kinematics, so its guarantee holds for the commanded velocity, not exactly for
   the integrated pose; the reachable-velocity scaling keeps the gap small.
@@ -799,10 +912,21 @@ Implementation is complete across the three vertical slices. Natural next steps:
 - Full-scale MotionDiffuser replication (and the optional speculative-decoding
   experiment) is out of scope; the diffusion model is
   deliberately small and CPU-trainable.
-- Constant velocity is a strong baseline at short horizons on this data (smooth,
-  near-constant-velocity motion at `dt = 0.5 s`), so the learned models are most
+- The visibility profile is sampled per agent and given to the predictors as an
+  **oracle** input. Attentiveness is not observable by a real robot; the
+  deployable variants are visible-only (carrying/geometry) or an inferred
+  attentiveness estimate from behaviour. Human yielding is softened by the same
+  visibility field, so a distracted carrier may take almost none of the ORCA
+  recovery.
+- Blindspot profiles are direction-dependent and randomized within each kind;
+  the RDF figure aggregates thousands of ego frames. A single frame has only
+  `M` neighbour points, so per-frame RDFs are not meaningful.
+- Constant velocity is still a reasonable short-horizon baseline, but per-agent
+  cruise speeds, acceleration limits and the time-varying pace break the
+  constant-velocity assumption: CV's `H=1` error is no longer zero, and ORCA
+  plans only against instantaneous velocities. The learned models are most
   useful at longer horizons and for the multimodal interaction cases the planner
-  actually consumes. The benchmark reports both regimes rather than cherry-picking.
+  consumes.
 - The reduced Trajectron++ is a like-for-like multimodal baseline, not a faithful
   reproduction of the published architecture (no graph attention or depthwise
   encoders).

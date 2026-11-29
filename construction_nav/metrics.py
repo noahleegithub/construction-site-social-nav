@@ -82,6 +82,28 @@ def h_C(p: np.ndarray, q: np.ndarray, D_C: float) -> float:
     return float(np.sum((np.asarray(p) - np.asarray(q)) ** 2) - D_C**2)
 
 
+def agent_overlap_terms(
+    agent_pos: np.ndarray, D_S: np.ndarray
+) -> tuple[tuple[np.ndarray, np.ndarray], np.ndarray]:
+    """Pairwise agent-body penetration, positive when two agents overlap.
+
+    Returns ``((i_index, j_index), penetration)`` for every unordered pair.
+    ``penetration = D_S_i + D_S_j - ||p_i - p_j||`` in metres, so it is
+    positive when the two body disks intersect. The environment records these
+    terms because pure ORCA has no positional correction at ``dt = 0.5 s``.
+    """
+    pos = np.asarray(agent_pos, dtype=float)
+    radii = np.asarray(D_S, dtype=float)
+    n = len(pos)
+    if n < 2:
+        empty = np.zeros(0, dtype=int)
+        return (empty, empty), np.zeros(0)
+    iu = np.triu_indices(n, 1)
+    dist = np.linalg.norm(pos[iu[0]] - pos[iu[1]], axis=-1)
+    body = radii[iu[0]] + radii[iu[1]]
+    return iu, body - dist
+
+
 def min_h_S(robot_pos: np.ndarray, agent_pos: np.ndarray, D_S: np.ndarray) -> float:
     """Minimum hard term between the robot and every agent."""
     agent_pos = np.asarray(agent_pos, dtype=float)
@@ -165,6 +187,12 @@ def summarize_trial(
         "offroad_time": getattr(env, "offroad_time", 0.0),
         "n_collision_steps": env.n_collision_steps,
         "n_collision_events": env.n_collision_events,
+        "n_agent_overlap_steps": getattr(env, "n_agent_overlap_steps", 0),
+        "n_agent_overlap_events": getattr(env, "n_agent_overlap_events", 0),
+        "max_agent_penetration": getattr(env, "max_agent_penetration", 0.0),
+        "blindspot_time": getattr(env, "blindspot_time", 0.0),
+        "blindspot_integral": getattr(env, "blindspot_integral", 0.0),
+        "n_blindspot_entries": getattr(env, "n_blindspot_entries", 0),
         "collided": env.n_collision_steps > 0,
         "J": J,
     }

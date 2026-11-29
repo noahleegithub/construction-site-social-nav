@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Train the learned predictors (diffusion + reduced Trajectron++).
 
-    python scripts/train.py --agents 7 --epochs 80 --out-dir figures
+    python scripts/train.py --agents 7 --epochs 40 --out-dir figures
 
 Builds train / validation / test datasets by rolling out randomized construction
 sites, trains both models on the train split (early-stopped on validation), saves
@@ -32,12 +32,16 @@ def main() -> None:
     parser.add_argument("--train-scenes", type=int, default=32)
     parser.add_argument("--val-scenes", type=int, default=8)
     parser.add_argument("--test-scenes", type=int, default=12)
-    parser.add_argument("--epochs", type=int, default=80)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--layers", type=int, default=2)
-    parser.add_argument("--patience", type=int, default=20)
+    parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument(
+        "--trajectron-patience", type=int, default=6,
+        help="early-stopping patience for Trajectron++ (it saturates faster)",
+    )
     parser.add_argument("--modes", type=int, default=6, help="K for the diffusion model")
     parser.add_argument(
         "--trajectron-modes", type=int, default=20,
@@ -90,7 +94,7 @@ def main() -> None:
     t_model, t_hist = train_trajectron(
         train, val, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
         n_modes=args.trajectron_modes, seed=args.seed,
-        d_model=args.d_model, n_layers=args.layers, patience=args.patience,
+        d_model=args.d_model, n_layers=args.layers, patience=args.trajectron_patience,
     )
     trajectron = TrajectronPredictor(t_model)
     ckpt = save_trajectron(args.checkpoint_dir / "trajectron.pt", trajectron)
@@ -112,7 +116,11 @@ def main() -> None:
         "trajectron_modes": args.trajectron_modes,
         "trajectron_target_scale": t_model.target_scale,
         "diffusion": {"train": d_hist["train"], "val": d_hist["val"]},
-        "trajectron": {"train": t_hist["train"], "val": t_hist["val"]},
+        "trajectron": {
+            "train": t_hist["train"],
+            "val": t_hist["val"],
+            "val_ade_m": t_hist.get("val_ade_m", []),
+        },
     }
     out = args.out_dir / "training_summary.json"
     out.write_text(json.dumps(summary, indent=2))

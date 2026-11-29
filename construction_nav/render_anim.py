@@ -117,7 +117,9 @@ class _ScenePanel:
 
         self.fov_wedges: list[Wedge] = []
         self.blind_wedges: list[Wedge] = []
+        self.occluder_wedges: list[list[Wedge]] = []
         self.kinds: list[str] = []
+        self.profiles = [getattr(a, "profile", None) for a in scene.agents]
         self.human: dict[int, Circle] = {}
         self.vehicle: dict[int, Polygon] = {}
 
@@ -144,6 +146,14 @@ class _ScenePanel:
             self.ax.add_patch(blind)
             self.fov_wedges.append(fov)
             self.blind_wedges.append(blind)
+            per_agent: list[Wedge] = []
+            for _sector in range(2):
+                occ = Wedge((0, 0), 1.0, 0, 0, width=0.5,
+                            facecolor=STYLE["blind_color"], edgecolor="none",
+                            alpha=0.25, zorder=4)
+                self.ax.add_patch(occ)
+                per_agent.append(occ)
+            self.occluder_wedges.append(per_agent)
 
         for i, kind in enumerate(self.kinds):
             if kind == "human":
@@ -249,11 +259,39 @@ class _ScenePanel:
             pos = frame["agent_pos"][i]
             heading = frame["agent_heading"][i]
             theta = float(np.degrees(np.arctan2(heading[1], heading[0])))
-            self._wedge(self.fov_wedges[i], pos, theta, self.layout.fov_range,
-                        np.degrees(C.FOV_HALF_ANGLE))
+            profile = self.profiles[i] if i < len(self.profiles) else None
+            fov_half = (
+                profile.fov_half_angle if profile is not None
+                else C.FOV_HALF_ANGLE
+            )
+            fov_range = (
+                profile.fov_range if profile is not None else self.layout.fov_range
+            )
+            blind_half = (
+                profile.blind_half_angle if profile is not None
+                else C.BLIND_HALF_ANGLE[self.kinds[i]]
+            )
+            blind_range = (
+                profile.blind_range if profile is not None
+                else self.layout.blind_range
+            )
+            self._wedge(self.fov_wedges[i], pos, theta, fov_range,
+                        np.degrees(fov_half))
             self._wedge(self.blind_wedges[i], pos, theta + 180.0,
-                        self.layout.blind_range,
-                        np.degrees(C.BLIND_HALF_ANGLE[self.kinds[i]]))
+                        blind_range, np.degrees(blind_half))
+            sectors = profile.occluders if profile is not None else ()
+            for j, wedge in enumerate(self.occluder_wedges[i]):
+                if j < len(sectors):
+                    sector = sectors[j]
+                    center = theta + np.degrees(sector.center_angle)
+                    wedge.set_visible(True)
+                    wedge.set_center((float(pos[0]), float(pos[1])))
+                    wedge.set_radius(float(sector.r_max))
+                    wedge.set_width(max(float(sector.r_max - sector.r_min), 1e-6))
+                    wedge.set_theta1(center - np.degrees(sector.half_angle))
+                    wedge.set_theta2(center + np.degrees(sector.half_angle))
+                else:
+                    wedge.set_visible(False)
 
         alpha = {
             "working": STYLE["working_alpha"],

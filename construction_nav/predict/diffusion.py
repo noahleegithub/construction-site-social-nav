@@ -77,11 +77,12 @@ class JointDenoiser(torch.nn.Module):
         state: torch.Tensor,      # (B, N)
         t: torch.Tensor,          # (B,) normalised to [0, 1]
         map_patch: torch.Tensor | None = None,  # (B, N, G, G)
+        vis: torch.Tensor | None = None,        # (B, N, VIS_FEATURES)
     ) -> torch.Tensor:
         # The model predicts the *displacement* to each future step relative to
         # the last observed position (the anchor is added back after sampling);
         # the encoder carries the position + velocity features and local map.
-        cond = self.encoder(hist, kind, state, map_patch)
+        cond = self.encoder(hist, kind, state, map_patch, vis)
         x = self.future_proj(noisy) + cond + self.step_emb(t)[:, None, :]
         x = self.mixer(x)
         return self.out(x)
@@ -180,6 +181,7 @@ def ddim_sample_conditioned(
     safety_margin: float = 0.0,
     project_safety: bool = True,
     map_patch: torch.Tensor | None = None,
+    vis: torch.Tensor | None = None,
     target_scale: float = 1.0,
 ) -> torch.Tensor:
     """Sample agent futures conditioned on a fixed robot plan (inpainting).
@@ -206,6 +208,7 @@ def ddim_sample_conditioned(
     kind_k = kind.expand(n_samples, n)
     state_k = state.expand(n_samples, n)
     map_k = None if map_patch is None else map_patch.expand(n_samples, n, -1, -1)
+    vis_k = None if vis is None else vis.expand(n_samples, n, -1)
     x = torch.randn(n_samples, n, horizon * 2, device=hist.device)
 
     steps = torch.linspace(schedule.n_steps - 1, 0, n_steps).long()
@@ -213,7 +216,7 @@ def ddim_sample_conditioned(
         tb = torch.full((n_samples,), int(t), device=hist.device)
         ab = schedule.alpha_bar[int(t)]
         x0 = model(
-            x, hist_k, kind_k, state_k, tb.float() / schedule.n_steps, map_k
+            x, hist_k, kind_k, state_k, tb.float() / schedule.n_steps, map_k, vis_k
         )
         x0 = x0.clamp(-10.0, 10.0).reshape(n_samples, n, horizon, 2)
         absolute = x0 * target_scale + cv + pos0[:, :, None, :]  # (K, N, H, 2)
@@ -254,6 +257,7 @@ def ddim_sample(
     n_samples: int,
     n_steps: int = 10,
     map_patch: torch.Tensor | None = None,
+    vis: torch.Tensor | None = None,
     target_scale: float = 1.0,
 ) -> torch.Tensor:
     """Deterministic DDIM sampling; returns absolute ``(B, K, N, H, 2)``."""
@@ -264,6 +268,8 @@ def ddim_sample(
     state = state.repeat_interleave(n_samples, dim=0)
     if map_patch is not None:
         map_patch = map_patch.repeat_interleave(n_samples, dim=0)
+    if vis is not None:
+        vis = vis.repeat_interleave(n_samples, dim=0)
     x = torch.randn(b * n_samples, n, horizon * 2, device=hist.device)
 
     steps = torch.linspace(schedule.n_steps - 1, 0, n_steps).long()
@@ -273,7 +279,7 @@ def ddim_sample(
         # The denoiser predicts the standardised x0 directly (stable for small
         # models / few steps); the scale is undone below.
         x0 = model(
-            x, hist, kind, state, t_batch.float() / schedule.n_steps, map_patch
+            x, hist, kind, state, t_batch.float() / schedule.n_steps, map_patch, vis
         ).clamp(-10.0, 10.0)
         if i < len(steps) - 1:
             ab_prev = schedule.alpha_bar[int(steps[i + 1])]
@@ -300,6 +306,7 @@ def _batch(batch: dict, device: str) -> tuple[torch.Tensor, ...]:
         batch["state"].to(device),
         batch["future"].to(device),
         batch["map"].to(device) if "map" in batch else None,
+        batch["visibility"].to(device) if "visibility" in batch else None,
     )
 
 
@@ -319,7 +326,7 @@ def eval_diffusion_loss(
     generator = torch.Generator(device=device).manual_seed(seed)
     total, count = 0.0, 0
     for batch in loader:
-        hist, kind, state, future, map_patch = _batch(batch, device)
+        hist, kind, state, future, map_patch, vis = _batch(batch, device)
         x0 = _flatten_future(residual_target(future, hist, schedule.dt)) / scale
         noise = torch.randn(x0.shape, generator=generator, device=device, dtype=x0.dtype)
         t = torch.randint(
@@ -327,7 +334,7 @@ def eval_diffusion_loss(
         )
         xt = schedule.q_sample(x0, t, noise)
         pred = model(
-            xt, hist, kind, state, t.float() / schedule.n_steps, map_patch
+            xt, hist, kind, state, t.float() / schedule.n_steps, map_patch, vis
         )
         total += float(F.mse_loss(pred, x0)) * x0.shape[0]
         count += x0.shape[0]
@@ -389,13 +396,13 @@ def train_diffusion(
         model.train()
         total, count = 0.0, 0
         for batch in loader:
-            hist, kind, state, future, map_patch = _batch(batch, device)
+            hist, kind, state, future, map_patch, vis = _batch(batch, device)
             x0 = _flatten_future(residual_target(future, hist, schedule.dt)) / scale
             noise = torch.randn_like(x0)
             t = torch.randint(0, diffusion_steps, (x0.shape[0],), device=x0.device)
             xt = schedule.q_sample(x0, t, noise)
             pred = model(
-                xt, hist, kind, state, t.float() / diffusion_steps, map_patch
+                xt, hist, kind, state, t.float() / diffusion_steps, map_patch, vis
             )
             loss = F.mse_loss(pred, x0)
             opt.zero_grad()
@@ -473,8 +480,8 @@ class DiffusionPredictor(Predictor):
     def _tensors(self, obs: Observation) -> tuple[torch.Tensor, ...]:
         return obs_tensors(obs, device=self.device)
 
-    # ``obs_tensors`` returns ``(hist, kind, state, map)``; keep the unpacking
-    # explicit at the call sites so a missing map stays ``None``.
+    # ``obs_tensors`` returns ``(hist, kind, state, map, visibility)``; keep the
+    # unpacking explicit at the call sites so a missing map stays ``None``.
 
     # -- inference ---------------------------------------------------------
 
@@ -498,13 +505,13 @@ class DiffusionPredictor(Predictor):
         n_samples = self.n_samples if n_samples is None else n_samples
         n_steps = self.sample_steps if n_steps is None else n_steps
         arena = float(obs.arena)
-        hist, kind, state, map_patch = self._tensors(obs)
+        hist, kind, state, map_patch, vis = self._tensors(obs)
 
         if robot_plan is None and ds_agents is None:
             samples = ddim_sample(
                 self.model, self.schedule, hist, kind, state,
                 n_samples=n_samples, n_steps=n_steps, map_patch=map_patch,
-                target_scale=self.target_scale,
+                vis=vis, target_scale=self.target_scale,
             )[0]
         else:
             if robot_plan is None or ds_agents is None:
@@ -519,17 +526,17 @@ class DiffusionPredictor(Predictor):
                 self.model, self.schedule, hist, kind, state, plan, ds,
                 n_samples=n_samples, n_steps=n_steps,
                 safety_margin=safety_margin / arena, map_patch=map_patch,
-                target_scale=self.target_scale,
+                vis=vis, target_scale=self.target_scale,
             )  # already (K, N, H, 2)
         return samples.cpu().numpy() * arena
 
     def predict(self, obs: Observation) -> PredictorOutput:
         m = len(obs.agent_kind)
-        hist, kind, state, map_patch = self._tensors(obs)
+        hist, kind, state, map_patch, vis = self._tensors(obs)
         samples = ddim_sample(
             self.model, self.schedule, hist, kind, state,
             n_samples=self.n_samples, n_steps=self.sample_steps,
-            map_patch=map_patch, target_scale=self.target_scale,
+            map_patch=map_patch, vis=vis, target_scale=self.target_scale,
         )[0]                                   # (K, N, H, 2) normalised
         samples = samples.cpu().numpy() * float(obs.arena)
 

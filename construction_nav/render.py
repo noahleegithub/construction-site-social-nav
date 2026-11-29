@@ -152,11 +152,14 @@ def draw_workstations(ax, scene: Scene) -> None:
 
 def draw_fov_cone(ax, agent: Agent, fov_range: float = C.FOV_RANGE_REF) -> None:
     center = agent.heading_deg
+    profile = getattr(agent, "profile", None)
+    half = profile.fov_half_angle if profile is not None else C.FOV_HALF_ANGLE
+    reach = profile.fov_range if profile is not None else fov_range
     ax.add_patch(
         Wedge(
-            agent.pos, fov_range,
-            center - np.rad2deg(C.FOV_HALF_ANGLE),
-            center + np.rad2deg(C.FOV_HALF_ANGLE),
+            agent.pos, reach,
+            center - np.rad2deg(half),
+            center + np.rad2deg(half),
             facecolor=STYLE["fov_color"], edgecolor="none", alpha=0.2, zorder=3,
         )
     )
@@ -164,16 +167,40 @@ def draw_fov_cone(ax, agent: Agent, fov_range: float = C.FOV_RANGE_REF) -> None:
 
 def draw_blindspot(ax, agent: Agent, blind_range: float = C.BLIND_RANGE_REF) -> None:
     center = agent.heading_deg + 180.0
-    half_angle = C.BLIND_HALF_ANGLE[agent.kind]
+    profile = getattr(agent, "profile", None)
+    half_angle = (
+        profile.blind_half_angle if profile is not None
+        else C.BLIND_HALF_ANGLE[agent.kind]
+    )
+    reach = profile.blind_range if profile is not None else blind_range
     ax.add_patch(
         Wedge(
-            agent.pos, blind_range,
+            agent.pos, reach,
             center - np.rad2deg(half_angle),
             center + np.rad2deg(half_angle),
             facecolor=STYLE["blind_color"], edgecolor=STYLE["blind_color"],
             alpha=0.16, hatch="xx", linewidth=0.0, zorder=3,
         )
     )
+
+
+def draw_occluders(ax, agent: Agent) -> None:
+    """Draw range-limited front occluders (bonnet, carried load)."""
+    profile = getattr(agent, "profile", None)
+    if profile is None:
+        return
+    for sector in profile.occluders:
+        center = agent.heading_deg + np.rad2deg(sector.center_angle)
+        ax.add_patch(
+            Wedge(
+                agent.pos, sector.r_max,
+                center - np.rad2deg(sector.half_angle),
+                center + np.rad2deg(sector.half_angle),
+                width=max(sector.r_max - sector.r_min, 1e-6),
+                facecolor=STYLE["blind_color"], edgecolor=STYLE["blind_color"],
+                alpha=0.28, hatch="//", linewidth=0.0, zorder=4,
+            )
+        )
 
 
 def body_scale(scene: Scene) -> float:
@@ -382,6 +409,7 @@ def render_scene(
         for agent in scene.agents:
             draw_fov_cone(ax, agent, layout.fov_range)
             draw_blindspot(ax, agent, layout.blind_range)
+            draw_occluders(ax, agent)
 
     draw_workstations(ax, scene)
     scale = body_scale(scene)

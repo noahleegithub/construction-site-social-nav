@@ -1,11 +1,18 @@
 """Reduced Trajectron++ baseline (design Section 5).
 
 An in-repo, CPU-sized re-implementation of the essential Trajectron++ ingredients:
-a recurrent history encoder, a **discrete conditional VAE** (a categorical latent
+a recurrent history encoder, a **discrete latent** (a categorical variable
 modelling the interaction modes), and a decoder that emits a future trajectory per
 mode. It is *joint* over the ``N = M + 1`` entities (agents + robot), like the
 diffusion model: the transformer mixer shares context across entities, while each
 entity carries its own categorical latent ``(N, K)``.
+
+The deployed predictor is the prior mixture ``p(y|h) = sum_k p(z_k|h) p(y|h,z_k)``.
+Training optimises that exact marginal likelihood over the ``K`` modes. The
+posterior encoder ``q(z|history, future)`` is retained for an ablation, but is not
+used for the deployed model: training on it leaks the future and leaves the
+prior modes that ``predict`` actually uses uncalibrated. The Gaussian variance has
+a floor so the NLL cannot be reduced by over-confidence alone.
 
 It is deliberately much smaller than the published Trajectron++ (no graph
 attention, no depthwise encoders): the point is a like-for-like multimodal
@@ -41,6 +48,7 @@ class TrajectronModel(torch.nn.Module):
         d_model: int = 64,
         n_heads: int = 4,
         n_layers: int = 1,
+        log_std_min: float = -1.0,
     ) -> None:
         super().__init__()
         self.horizon = horizon
@@ -48,6 +56,9 @@ class TrajectronModel(torch.nn.Module):
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_layers = n_layers
+        #: Lower clamp on log sigma. A floor prevents the NLL from buying
+        #: arbitrarily negative training values with an over-confident variance.
+        self.log_std_min = float(log_std_min)
         #: Standard deviation used to normalise future displacements.
         self.target_scale = 1.0
         self.encoder = EntityEncoder(d_model, n_kinds, n_states)
@@ -73,8 +84,9 @@ class TrajectronModel(torch.nn.Module):
         kind: torch.Tensor,
         state: torch.Tensor,
         map_patch: torch.Tensor | None = None,
+        vis: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.mixer(self.encoder(hist, kind, state, map_patch))  # (B, N, d)
+        return self.mixer(self.encoder(hist, kind, state, map_patch, vis))  # (B, N, d)
 
     def posterior_logits(self, ctx: torch.Tensor, future: torch.Tensor) -> torch.Tensor:
         b, n, h, _ = future.shape
@@ -99,7 +111,7 @@ class TrajectronModel(torch.nn.Module):
         out = self.decoder(torch.cat([ctx, z], dim=-1))
         out = out.reshape(b, n, *extra, self.horizon, 5)
         mu = out[..., :2]
-        log_std = out[..., 2:4].clamp(-4.0, 1.0)
+        log_std = out[..., 2:4].clamp(self.log_std_min, 1.0)
         rho = torch.tanh(out[..., 4])
         return mu, log_std, rho
 
@@ -118,6 +130,23 @@ class TrajectronModel(torch.nn.Module):
         probs = F.softmax(self.prior_logits(ctx), dim=-1)
         return samples, probs
 
+    @torch.no_grad()
+    def decode_all_modes_dist(
+        self, ctx: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Decode every mode with its Gaussian parameters and prior logits.
+
+        Returns ``(mu (B,N,K,H,2), log_std, rho (B,N,K,H), log_prior (B,N,K))``.
+        This is the test-time generative model: the marginal likelihood of a
+        future integrates the modes with the *prior* probabilities.
+        """
+        b, n, d = ctx.shape
+        k = self.n_modes
+        z = torch.eye(k, device=ctx.device).view(1, 1, k, k).expand(b, n, k, k)
+        mu, log_std, rho = self.decode_dist(ctx, z)
+        log_prior = F.log_softmax(self.prior_logits(ctx), dim=-1)
+        return mu, log_std, rho, log_prior
+
 
 def _batch(batch: dict, device: str) -> tuple[torch.Tensor, ...]:
     return (
@@ -126,6 +155,7 @@ def _batch(batch: dict, device: str) -> tuple[torch.Tensor, ...]:
         batch["state"].to(device),
         batch["future"].to(device),
         batch["map"].to(device) if "map" in batch else None,
+        batch["visibility"].to(device) if "visibility" in batch else None,
     )
 
 
@@ -137,16 +167,17 @@ def _delta_scale(data: Dataset) -> float:
     return float(delta.std().clamp_min(1e-3))
 
 
-def gaussian_nll(
+def gaussian_nll_terms(
     target: torch.Tensor,
     mu: torch.Tensor,
     log_std: torch.Tensor,
     rho: torch.Tensor,
 ) -> torch.Tensor:
-    """Negative log-likelihood of a bivariate Gaussian per future step.
+    """Per-step negative log-likelihood of a bivariate Gaussian.
 
     ``target``, ``mu`` and ``log_std`` are ``(..., H, 2)``; ``rho`` is
-    ``(..., H)``. The correlation is squashed inside :meth:`TrajectronModel.decode_dist`.
+    ``(..., H)``. Returns ``(..., H)`` so a mixture can be marginalised over
+    modes without averaging the per-step terms away.
     """
     sigma = log_std.exp().clamp_min(1e-3)
     z = (target - mu) / sigma
@@ -157,13 +188,53 @@ def gaussian_nll(
         - 2.0 * rho * z[..., 0] * z[..., 1]
         + z[..., 1] ** 2
     ) / one_minus
-    nll = (
+    return (
         0.5 * quad
         + log_std.sum(dim=-1)
         + 0.5 * torch.log(one_minus)
         + math.log(2.0 * math.pi)
     )
-    return nll.mean()
+
+
+def gaussian_nll(
+    target: torch.Tensor,
+    mu: torch.Tensor,
+    log_std: torch.Tensor,
+    rho: torch.Tensor,
+) -> torch.Tensor:
+    """Negative log-likelihood of a bivariate Gaussian per future step."""
+    return gaussian_nll_terms(target, mu, log_std, rho).mean()
+
+
+def marginal_nll(
+    target: torch.Tensor,
+    mu: torch.Tensor,
+    log_std: torch.Tensor,
+    rho: torch.Tensor,
+    log_prior: torch.Tensor,
+) -> torch.Tensor:
+    """Marginal NLL of the mixture, normalised per future step.
+
+    ``target`` is ``(B,N,H,2)`` and the mode tensors are ``(B,N,K,H,2)``.
+    Each mode's likelihood is the product over the horizon, so the log-likelihood
+    is summed over ``H`` *before* the ``logsumexp`` over modes. Averaging the
+    per-step marginal instead would model a mode switch at every step.
+    """
+    terms = gaussian_nll_terms(
+        target[:, :, None], mu, log_std, rho
+    )                                            # (B,N,K,H)
+    log_lik = -terms.sum(dim=-1)                 # (B,N,K)
+    log_mix = torch.logsumexp(log_prior + log_lik, dim=-1)  # (B,N)
+    return (-log_mix).mean() / target.shape[2]
+
+
+def best_of_k_ade(target: torch.Tensor, mu: torch.Tensor) -> torch.Tensor:
+    """Best-of-K average displacement error in standardised target units.
+
+    ``target`` is ``(B,N,H,2)`` and ``mu`` is ``(B,N,K,H,2)``.
+    """
+    dist = torch.linalg.norm(target[:, :, None, :, :] - mu, dim=-1)  # (B,N,K,H)
+    return dist.mean(dim=-1).min(dim=-1).values.mean()
 
 
 def train_trajectron(
@@ -173,24 +244,30 @@ def train_trajectron(
     batch_size: int = 64,
     lr: float = 2e-3,
     n_modes: int = 6,
-    beta: float = 0.05,
     seed: int = 0,
     device: str = "cpu",
     d_model: int = 128,
     n_heads: int = 4,
     n_layers: int = 2,
-    patience: int = 20,
+    patience: int = 6,
     warmup_frac: float = 0.05,
-    kl_warmup: int = 5,
-    gumbel_tau_start: float = 1.0,
-    gumbel_tau_end: float = 0.1,
+    log_std_min: float = -1.0,
     log=print,
 ) -> tuple[TrajectronModel, dict]:
-    """Train with the paper's Gaussian-NLL reconstruction + categorical KL.
+    """Train the deployed prior mixture by exact marginal likelihood.
 
-    The decoder emits a bivariate Gaussian per future step, so the
-    reconstruction term is a proper negative log-likelihood rather than MSE.
-    The Gumbel-Softmax temperature and the KL weight are annealed.
+    The model is a discrete-latent multimodal predictor: the prior ``p(z|h)``
+    supplies the mode weights and the decoder emits a Gaussian per mode. The
+    test-time distribution is therefore the **marginal** over all ``K`` modes,
+    so that is the training objective:
+
+        -log sum_k p(z_k|h) prod_t N(y_t | mu_k, sigma_k)
+
+    This replaces the posterior-only CVAE objective. The posterior encoder is
+    retained in the class as an ablation hook, but it is not used here: training
+    on ``q(z|history, future)`` leaks the future and leaves the prior modes the
+    predictor actually deploys uncalibrated. ``sigma`` has a floor so the NLL
+    cannot be bought with over-confidence.
     """
     torch.manual_seed(seed)
     model = TrajectronModel(
@@ -199,6 +276,7 @@ def train_trajectron(
         d_model=d_model,
         n_heads=n_heads,
         n_layers=n_layers,
+        log_std_min=log_std_min,
     ).to(device)
     scale = _delta_scale(data)
     model.target_scale = scale
@@ -207,38 +285,26 @@ def train_trajectron(
         opt, warmup_cosine_lambda(epochs, warmup_frac)
     )
     loader = make_loader(data, batch_size=batch_size, shuffle=True, seed=seed)
+    k = model.n_modes
 
-    history: dict[str, list[float]] = {"train": [], "val": []}
+    history: dict[str, list[float]] = {
+        "train": [], "val": [], "val_ade_m": []
+    }
     best_val = float("inf")
     best_state: dict[str, torch.Tensor] | None = None
     stale = 0
     for epoch in range(1, epochs + 1):
         model.train()
         total, count = 0.0, 0
-        tau = max(
-            gumbel_tau_end,
-            gumbel_tau_start
-            * (1.0 - (epoch - 1) / float(max(epochs - 1, 1))),
-        )
-        beta_eff = beta * min(1.0, epoch / float(max(kl_warmup, 1)))
         for batch in loader:
-            hist, kind, state, future, map_patch = _batch(batch, device)
+            hist, kind, state, future, map_patch, vis = _batch(batch, device)
             delta = (future - hist[:, :, -1:, :]) / scale
-            ctx = model.context(hist, kind, state, map_patch)
-            post_logits = model.posterior_logits(ctx, delta)
-            prior_logits = model.prior_logits(ctx)
-
-            # Straight-through categorical sample from the posterior.
-            z = F.gumbel_softmax(post_logits, tau=tau, hard=True)
+            ctx = model.context(hist, kind, state, map_patch, vis)
+            b, n, _ = ctx.shape
+            z = torch.eye(k, device=ctx.device).view(1, 1, k, k).expand(b, n, k, k)
             mu, log_std, rho = model.decode_dist(ctx, z)
-            recon = gaussian_nll(delta, mu, log_std, rho)
-
-            log_post = F.log_softmax(post_logits, dim=-1)
-            log_prior = F.log_softmax(prior_logits, dim=-1)
-            post = log_post.exp()
-            kl = (post * (log_post - log_prior)).sum(dim=-1).mean()
-
-            loss = recon + beta_eff * kl
+            log_prior = F.log_softmax(model.prior_logits(ctx), dim=-1)
+            loss = marginal_nll(delta, mu, log_std, rho, log_prior)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -247,11 +313,11 @@ def train_trajectron(
             count += hist.shape[0]
         history["train"].append(total / max(count, 1))
         if val_data is not None:
-            value = eval_trajectron_loss(
-                model, val_data, beta, device, tau=gumbel_tau_end,
-                target_scale=scale,
+            value, ade_m = eval_trajectron_loss(
+                model, val_data, device, target_scale=scale
             )
             history["val"].append(value)
+            history["val_ade_m"].append(ade_m)
             if value < best_val - 1e-6:
                 best_val = value
                 best_state = {
@@ -267,7 +333,10 @@ def train_trajectron(
                 f"lr {opt.param_groups[0]['lr']:.2e}"
             )
             if history["val"]:
-                msg += f"  val {history['val'][-1]:.4f}"
+                msg += (
+                    f"  val {history['val'][-1]:.4f}"
+                    f"  val_ade {history['val_ade_m'][-1]:.3f} m"
+                )
             log(msg)
         if val_data is not None and patience and stale >= patience:
             log(f"early stop at epoch {epoch} (best val {best_val:.4f})")
@@ -284,30 +353,30 @@ def train_trajectron(
 def eval_trajectron_loss(
     model: TrajectronModel,
     data: Dataset,
-    beta: float = 0.05,
     device: str = "cpu",
     batch_size: int = 128,
-    tau: float = 0.1,
     target_scale: float = 1.0,
-) -> float:
+) -> tuple[float, float]:
+    """Return ``(marginal NLL per step, best-of-K ADE in metres)``.
+
+    This is the model's actual test-time predictive distribution: every mode is
+    evaluated and the prior supplies the mixture weights. The posterior is not
+    used, so the validation number is not contaminated by the future.
+    """
     model.eval()
     loader = make_loader(data, batch_size=batch_size, shuffle=False)
-    total, count = 0.0, 0
+    total_nll, total_ade, count = 0.0, 0.0, 0
     for batch in loader:
-        hist, kind, state, future, map_patch = _batch(batch, device)
+        hist, kind, state, future, map_patch, vis = _batch(batch, device)
         delta = (future - hist[:, :, -1:, :]) / target_scale
-        ctx = model.context(hist, kind, state, map_patch)
-        post_logits = model.posterior_logits(ctx, delta)
-        prior_logits = model.prior_logits(ctx)
-        z = F.gumbel_softmax(post_logits, tau=tau, hard=True)
-        mu, log_std, rho = model.decode_dist(ctx, z)
-        recon = gaussian_nll(delta, mu, log_std, rho)
-        log_post = F.log_softmax(post_logits, dim=-1)
-        log_prior = F.log_softmax(prior_logits, dim=-1)
-        kl = (log_post.exp() * (log_post - log_prior)).sum(dim=-1).mean()
-        total += float(recon + beta * kl) * hist.shape[0]
+        ctx = model.context(hist, kind, state, map_patch, vis)
+        mu, log_std, rho, log_prior = model.decode_all_modes_dist(ctx)
+        nll = marginal_nll(delta, mu, log_std, rho, log_prior)
+        ade = best_of_k_ade(delta, mu) * target_scale * data.arena
+        total_nll += float(nll) * hist.shape[0]
+        total_ade += float(ade) * hist.shape[0]
         count += hist.shape[0]
-    return total / max(count, 1)
+    return total_nll / max(count, 1), total_ade / max(count, 1)
 
 
 class TrajectronPredictor(Predictor):
@@ -322,9 +391,9 @@ class TrajectronPredictor(Predictor):
 
     def predict(self, obs: Observation) -> PredictorOutput:
         m = len(obs.agent_kind)
-        hist, kind, state, map_patch = obs_tensors(obs, device=self.device)
+        hist, kind, state, map_patch, vis = obs_tensors(obs, device=self.device)
         with torch.no_grad():
-            ctx = self.model.context(hist, kind, state, map_patch)
+            ctx = self.model.context(hist, kind, state, map_patch, vis)
             samples, probs = self.model.decode_all_modes(ctx)   # (1,N,K,H,2), (1,N,K)
 
         # Decoded futures are standardised displacements from the last observed
@@ -361,6 +430,7 @@ def save_predictor(path: str | Path, predictor: TrajectronPredictor) -> Path:
             "d_model": predictor.model.d_model,
             "n_heads": predictor.model.n_heads,
             "n_layers": predictor.model.n_layers,
+            "log_std_min": predictor.model.log_std_min,
             "target_scale": predictor.model.target_scale,
         },
         path,
@@ -376,6 +446,7 @@ def load_predictor(path: str | Path, device: str = "cpu") -> TrajectronPredictor
         d_model=int(ckpt.get("d_model", 64)),
         n_heads=int(ckpt.get("n_heads", 4)),
         n_layers=int(ckpt.get("n_layers", 1)),
+        log_std_min=float(ckpt.get("log_std_min", -1.0)),
     )
     model.load_state_dict(ckpt["state_dict"])
     model.target_scale = float(ckpt.get("target_scale", 1.0))

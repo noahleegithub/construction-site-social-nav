@@ -21,6 +21,17 @@ from construction_nav.entities import Agent, Highway, Node, Robot, Scene
 from construction_nav.map import RoadMap
 from construction_nav.orca import combined_radius, orca_halfplane
 from construction_nav.orca import solve as orca_solve
+from construction_nav.metrics import agent_overlap_terms
+from construction_nav.perception import (
+    PerceptionProfile,
+    default_profile,
+    in_blindspot as profile_in_blindspot,
+    in_fov as profile_in_fov,
+    in_occluder as profile_in_occluder,
+    observation_visibility,
+    sample_profile,
+    visibility_features,
+)
 from construction_nav.graph import (
     adjacency,
     arc_lengths,
@@ -53,9 +64,9 @@ def generate_scene(
     """Generate a representative static worksite snapshot per Section 3.
 
     ``num_agents`` counts the non-robot agents (M). Workstation counts default
-    to the smallest number that gives every agent its own start station; pass
-    ``n_human_stations`` / ``n_vehicle_stations`` to override, but they must
-    still be large enough.
+    to enough stations for every agent's start plus the robot's reserved start
+    and two goals; pass ``n_human_stations`` / ``n_vehicle_stations`` to
+    override, but they must still be large enough.
     """
     if n_junctions < 2:
         raise ValueError("n_junctions must be >= 2 to form a shared junction mesh")
@@ -71,20 +82,22 @@ def generate_scene(
     junction_radius = C.JUNCTION_RADIUS_FRAC * arena
 
     # Kind split, then enough workstations for distinct spawn stations. The
-    # robot occupies one human workstation, hence ``n_humans + 1``.
+    # robot reserves three human stations: its start and its two goals. Keeping
+    # those free of agent destinations removes a pure-ORCA deadlock at a goal
+    # station, without adding any avoidance behaviour.
     n_vehicles = min(
         max(1, int(round(num_agents * C.VEHICLE_FRACTION))), num_agents - 1
     )
     n_humans = num_agents - n_vehicles
     if n_human_stations is None:
-        n_human_stations = max(C.N_HUMAN_STATIONS, n_humans + 1)
+        n_human_stations = max(C.N_HUMAN_STATIONS, n_humans + 3)
     if n_vehicle_stations is None:
         n_vehicle_stations = max(C.N_VEHICLE_STATIONS, n_vehicles)
     if n_human_stations < 2 or n_vehicle_stations < 2:
         raise ValueError("each kind needs >= 2 workstations for agents to cycle between")
-    if n_human_stations < n_humans + 1:
+    if n_human_stations < n_humans + 3:
         raise ValueError(
-            "n_human_stations must cover every human plus the robot's station"
+            "n_human_stations must cover every human plus the robot's start and goals"
         )
     if n_vehicle_stations < n_vehicles:
         raise ValueError("n_vehicle_stations must cover every vehicle")
@@ -207,17 +220,22 @@ def generate_scene(
     berth_count: dict[int, int] = {}
 
     used_start: dict[str, set[int]]
-    used_start = {"human": {start}, "vehicle": set()}  # robot occupies its human station
+    used_start = {"human": {start}, "vehicle": set()}  # robot occupies its human start
+    reserved_human = {start, goal, second}
     for kind in kinds:
         stations = vehicle_ws if kind == "vehicle" else human_ws
         adj = adj_vehicle if kind == "vehicle" else adj_human
+        reserved = reserved_human if kind == "human" else set()
 
         # Prefer an unoccupied start station so no two agents spawn coincident;
-        # the partner station is likewise spread out when possible.
-        free_starts = [s for s in stations if s not in used_start[kind]]
-        start_pool = free_starts or list(stations)
+        # the partner station is likewise spread out when possible. Human agents
+        # never start or settle at a station the robot uses as a start or goal.
+        free_starts = [
+            s for s in stations if s not in used_start[kind] and s not in reserved
+        ]
+        start_pool = free_starts or [s for s in stations if s not in reserved]
         a = int(rng.choice(start_pool))
-        partners = [s for s in stations if s != a]
+        partners = [s for s in stations if s != a and s not in reserved]
         free_partners = [s for s in partners if s not in used_start[kind]]
         b = int(rng.choice(free_partners or partners))
         used_start[kind].add(a)
@@ -313,9 +331,14 @@ def _make_agent(
     layout: C.Layout,
     berth_a: int = 0,
     berth_b: int = 0,
+    state_override: str | None = None,
 ) -> Agent:
     points = np.array([scene.nodes[i].pos for i in route])
-    state = "working" if rng.random() < C.WORKING_PROBABILITY else "moving"
+    state = (
+        state_override
+        if state_override is not None
+        else ("working" if rng.random() < C.WORKING_PROBABILITY else "moving")
+    )
 
     # Agents always spawn at their (distinct) start station ``a`` so no two
     # agents of a kind begin coincident; moving agents start near that station.
@@ -335,6 +358,9 @@ def _make_agent(
         ang = rng.uniform(0, 2 * np.pi)
         heading = np.array([np.cos(ang), np.sin(ang)])
 
+    carrying = bool(kind == "human" and rng.random() < C.HUMAN_CARRYING_FRACTION)
+    profile = sample_profile(rng, kind, carrying, layout)
+
     agent = Agent(
         kind=kind,
         pos=np.asarray(pos),
@@ -347,7 +373,23 @@ def _make_agent(
         route=list(route),
         berth_a=berth_a,
         berth_b=berth_b,
-        nominal_speed=layout.vehicle_speed if kind == "vehicle" else layout.human_speed,
+        carrying=carrying,
+        profile=profile,
+        nominal_speed=float(
+            rng.uniform(
+                *(layout.vehicle_speed_range if kind == "vehicle"
+                  else layout.human_speed_range)
+            )
+        ),
+        max_accel=float(
+            rng.uniform(
+                *(layout.vehicle_accel_range if kind == "vehicle"
+                  else layout.human_accel_range)
+            )
+        ),
+        speed_factor=1.0,
+        speed_factor_theta=float(rng.uniform(*C.SPEED_FACTOR_THETA_RANGE)),
+        speed_factor_sigma=float(rng.uniform(*C.SPEED_FACTOR_SIGMA_RANGE)),
     )
     _prime_agent_dynamics(rng, agent, scene)
     return agent
@@ -371,7 +413,14 @@ def _prime_agent_dynamics(rng: np.random.Generator, agent: Agent, scene: Scene) 
         agent.dwell_remaining = 0.0
         agent.trip_route = _trip(agent, scene)
 
-    agent.speed = agent.nominal_speed
+    agent.speed = (
+        0.0 if agent.state == "working"
+        else agent.nominal_speed * float(rng.uniform(0.5, 1.0))
+    )
+    agent.speed_factor = (
+        float(rng.uniform(*C.SPEED_FACTOR_TRIP_RANGE))
+        if agent.state == "moving" else 1.0
+    )
     agent.history = [agent.pos.copy()]
 
 
@@ -384,18 +433,6 @@ def _trip(agent: Agent, scene: Scene) -> list[int]:
     adj = adjacency(scene, agent.kind)
     path = shortest_path(adj, agent.at_station, agent.target_station)
     return path or list(agent.route)
-
-
-def _deterministic_direction(i: int, j: int) -> np.ndarray:
-    """A repeatable unit vector for an exactly coincident pair.
-
-    Two agents can land on the same point (a shared berth, a saturating
-    constraint). The separation direction has to be chosen without any geometry
-    to work from, so derive it from the pair's indices -- deterministic, and
-    different for different pairs so a pile-up does not all move the same way.
-    """
-    angle = 2.0 * np.pi * ((7 * i + 13 * j) % 16) / 16.0
-    return np.array([np.cos(angle), np.sin(angle)])
 
 
 def _spawn_margins(scene: Scene, kind: str, pos: np.ndarray) -> tuple[float, float]:
@@ -444,6 +481,14 @@ def _make_spaced_agent(
             best_score = score
             best = candidate
     assert best is not None
+    cross, same = _spawn_margins(scene, kind, best.pos)
+    if cross < layout.spawn_clearance or same < same_sep:
+        # The route is too crowded near every sampled spawn point. Fall back to
+        # a worker standing at its (station-separated) start berth.
+        return _make_agent(
+            rng, scene, kind, a, b, route, radii, layout,
+            berth_a, berth_b, state_override="working",
+        )
     return best
 
 
@@ -465,13 +510,27 @@ def _validate_scene(scene: Scene) -> None:
             assert h.access == C.SHARED, "junction mesh corridors must be shared"
 
     # Agents must not start on top of each other or the robot. Opposite-kind
-    # pairs (and any agent vs the robot) are held to the full cross-kind buffer.
+    # pairs keep a physical buffer; the full cross-kind buffer is a spawn
+    # preference and is relaxed when a crowded route has no valid sample.
     for i, ag in enumerate(scene.agents):
         assert np.linalg.norm(ag.pos - scene.robot_pos) > 1e-6, "agent spawned on the robot"
         for other in scene.agents[i + 1:]:
             assert np.linalg.norm(ag.pos - other.pos) > 1e-6, "agents spawned coincident"
             if ag.kind != other.kind:
-                assert np.linalg.norm(ag.pos - other.pos) >= layout.spawn_clearance * 0.5, (
+                body = ag.D_S + other.D_S
+                # On the Robotarium miniature site every radius is floored at
+                # the physical robot diameter, so the agents are large relative
+                # to the scaled site. Keep them physically separated, but do not
+                # apply the reference-scale spawn buffer there.
+                floored = (
+                    ag.D_S
+                    > C.RADII_REF[ag.kind]["D_S"] * layout.k * 1.01
+                )
+                minimum = (
+                    0.75 * body if floored
+                    else max(body + 0.02 * layout.arena, 0.15 * layout.spawn_clearance)
+                )
+                assert np.linalg.norm(ag.pos - other.pos) >= minimum, (
                     "human and vehicle agents start too close"
                 )
 
@@ -526,6 +585,8 @@ class Observation:
     robot_history: np.ndarray             # (T, 2)
     arena: float = C.ARENA_SIZE           # site side length, metres (for scaling)
     road_map: RoadMap | None = None       # explicit road/off-road geometry
+    #: Visibility of the robot in each agent's frame, ``(M, VIS_FEATURES)``.
+    visibility: np.ndarray | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +606,10 @@ class StepInfo:
     froze: bool                           # robot commanded ~zero while not done
     offroad_integral: float = 0.0         # accumulated road-margin deficit (m*s)
     offroad_time: float = 0.0             # seconds spent off-road
+    agent_overlap: bool = False           # any agent-agent body overlap this step
+    max_agent_penetration: float = 0.0    # deepest agent-agent overlap so far (m)
+    blindspot: bool = False               # robot is in some agent's blind sector
+    blindspot_integral: float = 0.0       # accumulated visibility deficit (s)
 
 
 @dataclass
@@ -554,7 +619,6 @@ class ConstructionEnv:
     scene: Scene
     dt: float = C.DT
     use_avoidance: bool = True
-    social_fallback: bool = True
     seed: int | None = None
     rng: np.random.Generator = field(init=False)
     robot: Robot = field(init=False)
@@ -571,6 +635,18 @@ class ConstructionEnv:
     # enters the hard radius, not on every step it stays inside it.
     n_collision_events: int = field(init=False, default=0)
     _contact: np.ndarray = field(init=False, default_factory=lambda: np.zeros(0, bool))
+    # Agent-agent overlap is a *diagnostic*: pure ORCA has no positional
+    # correction, so dense scenes can briefly overlap at dt = 0.5 s.
+    n_agent_overlap_steps: int = field(init=False, default=0)
+    n_agent_overlap_events: int = field(init=False, default=0)
+    max_agent_penetration: float = field(init=False, default=0.0)
+    _agent_overlap_pairs: set[tuple[int, int]] = field(
+        init=False, default_factory=set
+    )
+    blindspot_time: float = field(init=False, default=0.0)
+    blindspot_integral: float = field(init=False, default=0.0)
+    n_blindspot_entries: int = field(init=False, default=0)
+    _blind_mask: set[int] = field(init=False, default_factory=set)
     robot_trajectory: list[np.ndarray] = field(init=False, default_factory=list)
     agent_trajectories: list[list[np.ndarray]] = field(init=False, default_factory=list)
 
@@ -602,6 +678,14 @@ class ConstructionEnv:
         self.offroad_time = 0.0
         self.n_collision_steps = 0
         self.n_collision_events = 0
+        self.n_agent_overlap_steps = 0
+        self.n_agent_overlap_events = 0
+        self.max_agent_penetration = 0.0
+        self._agent_overlap_pairs = set()
+        self.blindspot_time = 0.0
+        self.blindspot_integral = 0.0
+        self.n_blindspot_entries = 0
+        self._blind_mask = set()
         self._contact = np.zeros(len(self.scene.agents), dtype=bool)
         self.robot.history = [self.robot.pos.copy()]
         self.robot_trajectory = [self.robot.pos.copy()]
@@ -646,6 +730,17 @@ class ConstructionEnv:
             robot_history=robot_history,
             arena=self.scene.arena_size,
             road_map=self.scene.road_map,
+            visibility=np.stack(
+                [
+                    visibility_features(
+                        a.pos, a.theta, self.robot.pos,
+                        a.profile or default_profile(a.kind, self.layout, a.carrying),
+                        self.scene.arena_size,
+                    )
+                    for a in self.scene.agents
+                ],
+                axis=0,
+            ),
         )
 
     # -- stepping ---------------------------------------------------------
@@ -673,8 +768,6 @@ class ConstructionEnv:
         for agent in self.scene.agents:
             self.tick_agent(agent, snapshot=snapshot)
         self.contain_agents()
-        if self.social_fallback:
-            self.resolve_agent_overlaps()
 
         from construction_nav.dynamics import unicycle_step
 
@@ -727,6 +820,42 @@ class ConstructionEnv:
         self._contact = violating
         self.intrusion_integral += float(np.sum(self._intrusions()) * self.dt)
 
+        # Agent-agent overlap diagnostic (pure ORCA has no positional sweep).
+        agent_pos = np.array([a.pos for a in self.scene.agents], dtype=float)
+        ds = np.array([a.D_S for a in self.scene.agents], dtype=float)
+        (ii, jj), penetration = agent_overlap_terms(agent_pos, ds)
+        active = {
+            (int(i), int(j))
+            for i, j, p in zip(ii, jj, penetration)
+            if p > 0.0
+        }
+        self.n_agent_overlap_steps += int(bool(active))
+        self.n_agent_overlap_events += len(active - self._agent_overlap_pairs)
+        if penetration.size:
+            self.max_agent_penetration = max(
+                self.max_agent_penetration, float(penetration.max())
+            )
+        self._agent_overlap_pairs = active
+
+        blind_now = set()
+        for i, agent in enumerate(self.scene.agents):
+            delta = self.robot.pos - agent.pos
+            r = float(np.linalg.norm(delta))
+            theta = float(np.arctan2(delta[1], delta[0])) - agent.theta
+            profile = self._profile(agent)
+            if profile_in_blindspot(profile, r, theta) or profile_in_occluder(
+                profile, r, theta
+            ):
+                blind_now.add(i)
+        visibility_deficit = sum(
+            1.0 - self.visibility(agent, self.robot.pos)
+            for agent in self.scene.agents
+        )
+        self.blindspot_time += self.dt * float(bool(blind_now))
+        self.blindspot_integral += self.dt * float(visibility_deficit)
+        self.n_blindspot_entries += len(blind_now - self._blind_mask)
+        self._blind_mask = blind_now
+
         road_margin = C.ROAD_MARGIN_FRAC * self.scene.arena_size
         if self.scene.road_map is not None and self.scene.road_map.has_geometry:
             on_road_margin = float(
@@ -753,6 +882,10 @@ class ConstructionEnv:
             froze=froze,
             offroad_integral=self.offroad_integral,
             offroad_time=self.offroad_time,
+            agent_overlap=bool(self._agent_overlap_pairs),
+            max_agent_penetration=self.max_agent_penetration,
+            blindspot=bool(self._blind_mask),
+            blindspot_integral=self.blindspot_integral,
         )
 
     # -- external-state sync (Robotarium bridge) --------------------------
@@ -797,6 +930,20 @@ class ConstructionEnv:
                 self._begin_trip(agent)
             return 0.0, 0.0
 
+        # Time-varying pace: an OU factor around 1.0, clipped below the agent's
+        # cruise speed. It is updated once per moving step, before the route
+        # command is computed.
+        theta = agent.speed_factor_theta
+        sigma = agent.speed_factor_sigma
+        if theta > 0.0 or sigma > 0.0:
+            agent.speed_factor += (
+                theta * (1.0 - agent.speed_factor) * self.dt
+                + sigma * np.sqrt(self.dt) * float(self.rng.normal())
+            )
+            agent.speed_factor = float(
+                np.clip(agent.speed_factor, agent.speed_factor_min, 1.0)
+            )
+
         route = self._route_command(agent)
         if route is None or agent.state == "working":
             # ``_route_command`` detected arrival this step and snapped the agent
@@ -808,8 +955,6 @@ class ConstructionEnv:
 
         if self.use_avoidance:
             target = self._avoidance_velocity(agent, preferred, snapshot)
-            if self.social_fallback:
-                target = self._contact_fallback(agent, target, snapshot)
         else:
             target = preferred
 
@@ -820,6 +965,12 @@ class ConstructionEnv:
         heading_error = wrap_angle(
             float(np.arctan2(direction[1], direction[0])) - agent.theta
         )
+        # A target exactly opposite the heading is a ±pi tie. The two values are
+        # numerically interchangeable, and letting a floating-point difference
+        # pick the side breaks scale invariance; choose the left turn
+        # deterministically instead.
+        if abs(heading_error) > np.pi - 1e-7:
+            heading_error = np.pi
         # A unicycle/bicycle can only move along its heading, so a velocity the
         # steering cannot realise must not be driven at full speed. Scale by how
         # much of it is achievable within one step's turn budget; otherwise a
@@ -837,6 +988,12 @@ class ConstructionEnv:
             # would deadlock it mid-turn. Keep a crawl instead.
             realisable = max(realisable, 0.5)
         speed *= realisable
+        # Physical acceleration limit: a new desired speed is approached at the
+        # agent's sampled acceleration, not applied instantaneously.
+        if np.isfinite(agent.max_accel):
+            dv = agent.max_accel * self.dt
+            speed = float(np.clip(speed, agent.speed - dv, agent.speed + dv))
+        speed = float(np.clip(speed, 0.0, agent.nominal_speed))
         turn = C.HEADING_GAIN * heading_error
 
         if agent.kind == "vehicle":
@@ -858,6 +1015,9 @@ class ConstructionEnv:
         agent.at_station, agent.target_station = agent.target_station, agent.at_station
         agent.state = "moving"
         agent.trip_route = _trip(agent, self.scene)
+        # A fresh trip starts at a new pace, so speed heterogeneity is visible
+        # across legs rather than only as one permanent per-agent draw.
+        agent.speed_factor = float(self.rng.uniform(*C.SPEED_FACTOR_TRIP_RANGE))
 
     def _route_command(self, agent: Agent) -> tuple[np.ndarray, float] | None:
         """Preferred (holonomic) velocity for the agent's route this step.
@@ -913,7 +1073,7 @@ class ConstructionEnv:
 
         heading_error = wrap_angle(np.arctan2(desired[1], desired[0]) - agent.theta)
         align = max(0.0, float(np.cos(heading_error)))
-        speed = agent.nominal_speed * (0.25 + 0.75 * align)
+        speed = agent.nominal_speed * agent.speed_factor * (0.25 + 0.75 * align)
         return desired * speed, float(max_turn)
 
     def _berth_is_occupied(self, agent: Agent) -> bool:
@@ -942,10 +1102,11 @@ class ConstructionEnv:
 
         Agents avoid every neighbour within ``orca_neighbor_dist``
         (full observability). The pair splits the recovery vector by
-        ``C.ORCA_RESPONSIBILITY``: vehicles take 5 % against a human, so everyone
+        ``C.ORCA_RESPONSIBILITY``: vehicles take 20 % against a human, so everyone
         else yields to them, while like kinds split 50/50. The robot joins a
-        **human's** constraint set only when it is inside that human's field of
-        view; **vehicles never avoid the robot**, so they hold their path.
+        **human's** constraint set scaled by that human's visibility of the robot
+        (attentiveness and blind cone included); **vehicles never avoid the
+        robot**, so they hold their path.
         """
         snap = snapshot if snapshot is not None else self.agent_snapshot()
         pos_all = snap["pos"]
@@ -971,7 +1132,7 @@ class ConstructionEnv:
                 continue
             radius = combined_radius(agent.D_S, float(ds_all[i])) + margin
             # A stationary neighbour cannot reciprocate at all, so whoever is
-            # moving takes the whole recovery -- otherwise a 5 %-responsibility
+            # moving takes the whole recovery -- otherwise a 20 %-responsibility
             # vehicle would drive straight through someone standing at a station.
             if float(np.linalg.norm(vel_all[i])) < 1e-6:
                 share = 1.0
@@ -995,84 +1156,20 @@ class ConstructionEnv:
 
         if agent.kind == "human":
             gap = float(np.linalg.norm(self.robot.pos - agent.pos))
-            if gap <= layout.orca_neighbor_dist and self.in_fov(agent, self.robot.pos):
+            vis = self.visibility(agent, self.robot.pos)
+            if gap <= layout.orca_neighbor_dist and vis > 1e-6:
                 radius = max(agent.D_S, self.robot.D_S) + margin
                 robot_vel = self.robot.speed * np.array(
                     [np.cos(self.robot.theta), np.sin(self.robot.theta)]
                 )
                 constraint = orca_halfplane(
                     agent.pos, own_vel, self.robot.pos, robot_vel, radius,
-                    horizon, self.dt, share=0.5,
+                    horizon, self.dt, share=0.5 * vis,
                 )
                 if constraint is not None:
                     constraints.append(constraint)
 
         return orca_solve(preferred, constraints, agent.nominal_speed)
-
-    def _contact_fallback(
-        self,
-        agent: Agent,
-        target: np.ndarray,
-        snapshot: dict[str, object] | None = None,
-    ) -> np.ndarray:
-        """Short-range repulsion that engages only at body contact.
-
-        ORCA reasons in velocity space over a 4 s horizon and can still let a
-        pair drift inside ``D_S_i + D_S_j``: a vehicle with a 4.3 m turning
-        circle, or two agents converging on the same station berth. Below that
-        body radius an exponential social force is added on top of the ORCA
-        velocity; above it the correction is *exactly* zero, so ordinary
-        navigation remains pure ORCA.
-
-        The robot is deliberately **not** included: robot-to-person contact is
-        the quantity under evaluation, so it must not be silently suppressed.
-        """
-        snap = snapshot if snapshot is not None else self.agent_snapshot()
-        pos_all = snap["pos"]
-        vel_all = snap["vel"]
-        ds_all = snap["D_S"]
-        self_index = next(
-            k for k, candidate in enumerate(self.scene.agents) if candidate is agent
-        )
-        decay = max(self.layout.social_force_decay, 1e-6)
-        cap = C.SOCIAL_FORCE_MAX_MULT * agent.nominal_speed
-        own_vel = vel_all[self_index]
-        correction = np.zeros(2)
-        for i in range(len(self.scene.agents)):
-            if i == self_index:
-                continue
-            delta = agent.pos - pos_all[i]
-            d = float(np.linalg.norm(delta))
-            body = agent.D_S + float(ds_all[i])
-            if d > 1e-9:
-                direction = delta / d
-            else:
-                direction = _deterministic_direction(self_index, i)
-            # A force that only switches on at contact is already a step too late
-            # at dt = 0.5 s: a human and a vehicle close 0.6 m between decisions.
-            # Widen the band by the distance the pair would cover this step, so
-            # the fallback fires when contact is imminent rather than after it.
-            closing = max(0.0, -float(np.dot(own_vel - vel_all[i], direction)))
-            band = body + closing * self.dt
-            if d >= band:
-                continue
-            # A stationary neighbour cannot step aside, so the moving agent takes
-            # the whole correction -- the same rule as the ORCA split.
-            share = 1.0 if float(np.linalg.norm(vel_all[i])) < 1e-6 else 0.5
-            # ``exp(x) - 1`` is zero at the band edge, so the force switches on
-            # smoothly instead of stepping from nothing to full strength.
-            magnitude = (
-                C.SOCIAL_FORCE_GAIN
-                * agent.nominal_speed
-                * float(np.expm1((band - d) / decay))
-            )
-            correction += share * magnitude * direction
-        norm = float(np.linalg.norm(correction))
-        if norm < 1e-9:
-            return target
-        if norm > cap:
-            correction *= cap / norm
-        return target + correction
 
     def contain_agents(self) -> None:
         """Keep every agent inside the arena.
@@ -1086,59 +1183,6 @@ class ConstructionEnv:
         for agent in self.scene.agents:
             if np.any(agent.pos < 0.0) or np.any(agent.pos > limit):
                 agent.pos = np.clip(agent.pos, 0.0, limit)
-
-    def resolve_agent_overlaps(self) -> None:
-        """Separate any agents still overlapping after integration.
-
-        A velocity command cannot undo an exact coincidence, and a pair can be
-        inside contact for part of a step. This sweep pushes overlapping pairs
-        apart along the line joining them, leaving stationary agents where they
-        stand, and repeats until the set is clean or the pass budget is spent.
-
-        The *total* displacement of an agent is then capped at
-        ``OVERLAP_MAX_PUSH_FRAC`` of what it would have travelled, so a deep
-        overlap is recovered over a few steps rather than teleporting. The robot
-        is excluded: robot-to-person contact is the quantity under evaluation.
-        """
-        agents = self.scene.agents
-        if len(agents) < 2:
-            return
-        n = len(agents)
-        origin = [a.pos.copy() for a in agents]
-        for _ in range(C.OVERLAP_RELAX_ITERS):
-            moved = False
-            for i in range(n):
-                for j in range(i + 1, n):
-                    a, b = agents[i], agents[j]
-                    delta = a.pos - b.pos
-                    d = float(np.linalg.norm(delta))
-                    body = a.D_S + b.D_S
-                    if d >= body:
-                        continue
-                    direction = (
-                        delta / d if d > 1e-9 else _deterministic_direction(i, j)
-                    )
-                    push = 0.5 * (body - d)
-                    a_fixed = a.state == "working" or a.speed < 1e-6
-                    b_fixed = b.state == "working" or b.speed < 1e-6
-                    if a_fixed and not b_fixed:
-                        b.pos = b.pos - 2.0 * push * direction
-                    elif b_fixed and not a_fixed:
-                        a.pos = a.pos + 2.0 * push * direction
-                    else:
-                        a.pos = a.pos + push * direction
-                        b.pos = b.pos - push * direction
-                    moved = True
-            if not moved:
-                break
-        for idx, agent in enumerate(agents):
-            shift = agent.pos - origin[idx]
-            limit = C.OVERLAP_MAX_PUSH_FRAC * agent.nominal_speed * self.dt
-            size = float(np.linalg.norm(shift))
-            if size > limit:
-                shift *= limit / size
-                agent.pos = origin[idx] + shift
-            agent.pos = np.clip(agent.pos, 0.0, self.scene.arena_size)
 
     # -- robot helpers ----------------------------------------------------
 
@@ -1223,30 +1267,26 @@ class ConstructionEnv:
 
     # -- sensing ----------------------------------------------------------
 
-    @staticmethod
-    def _in_cone(
-        pos: np.ndarray,
-        theta: float,
-        target: np.ndarray,
-        half_angle: float,
-        rng_range: float,
-    ) -> bool:
-        delta = target - pos
-        d = float(np.linalg.norm(delta))
-        if d > rng_range or d < 1e-6:
-            return False
-        ang = float(np.arctan2(delta[1], delta[0]))
-        return abs(wrap_angle(ang - theta)) <= half_angle
+    def _profile(self, agent: Agent) -> PerceptionProfile:
+        return agent.profile or default_profile(
+            agent.kind, self.layout, agent.carrying
+        )
+
+    def visibility(self, agent: Agent, target: np.ndarray) -> float:
+        delta = np.asarray(target, dtype=float) - agent.pos
+        r = float(np.linalg.norm(delta))
+        theta = float(np.arctan2(delta[1], delta[0])) - agent.theta
+        return self._profile(agent).visibility(r, theta)
 
     def in_fov(self, agent: Agent, target: np.ndarray) -> bool:
-        return self._in_cone(agent.pos, agent.theta, target, C.FOV_HALF_ANGLE, self.layout.fov_range)
+        delta = np.asarray(target, dtype=float) - agent.pos
+        r = float(np.linalg.norm(delta))
+        theta = float(np.arctan2(delta[1], delta[0])) - agent.theta
+        return profile_in_fov(self._profile(agent), r, theta)
 
     def in_blindspot(self, agent: Agent, target: np.ndarray) -> bool:
-        return self._in_cone(
-            agent.pos,
-            wrap_angle(agent.theta + np.pi),
-            target,
-            C.BLIND_HALF_ANGLE[agent.kind],
-            self.layout.blind_range,
-        )
+        delta = np.asarray(target, dtype=float) - agent.pos
+        r = float(np.linalg.norm(delta))
+        theta = float(np.arctan2(delta[1], delta[0])) - agent.theta
+        return profile_in_blindspot(self._profile(agent), r, theta)
 

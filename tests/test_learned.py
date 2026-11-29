@@ -62,13 +62,15 @@ def test_dataset_round_trip(tmp_path):
     assert np.array_equal(back.kind, data.kind)
     assert back.map is not None
     assert np.allclose(back.map, data.map)
+    assert back.visibility is not None
+    assert np.allclose(back.visibility, data.visibility)
     assert back.arena == pytest.approx(data.arena)
     assert back.horizon == data.horizon
 
 
 def test_episode_windows_history_is_continuous():
     scene = generate_scene(seed=0, num_agents=5, arena=C.ARENA_SIZE)
-    hist, future, _kind, _state, _map = episode_windows(scene, steps=40)
+    hist, future, _kind, _state, _map, _vis = episode_windows(scene, steps=40)
     # The final history frame is the last observation, and the first future frame
     # is the very next step.
     assert hist.shape[0] == future.shape[0]
@@ -85,6 +87,7 @@ def test_scale_invariance_of_dataset():
     assert np.allclose(big.hist, small.hist, atol=1e-5)
     assert np.allclose(big.future, small.future, atol=1e-5)
     assert np.allclose(big.map, small.map, atol=1e-4)
+    assert np.allclose(big.visibility, small.visibility, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +158,30 @@ def test_diffusion_train_and_predict(tiny_data):
     assert np.all(np.isfinite(out.samples))
     assert out.weights.shape == (m, 4)
     assert np.allclose(out.weights.sum(axis=1), 1.0)
+
+
+def test_marginal_nll_is_at_least_as_good_as_best_mode():
+    """A mixture likelihood dominates any single component likelihood."""
+    torch = pytest.importorskip("torch")
+    from construction_nav.predict.trajectron import (
+        gaussian_nll_terms,
+        marginal_nll,
+    )
+
+    torch.manual_seed(0)
+    b, n, k, h = 2, 3, 5, 7
+    target = torch.randn(b, n, h, 2)
+    mu = torch.randn(b, n, k, h, 2)
+    log_std = torch.zeros(b, n, k, h, 2)
+    rho = torch.zeros(b, n, k, h)
+    log_prior = torch.log_softmax(torch.randn(b, n, k), dim=-1)
+
+    mixture = marginal_nll(target, mu, log_std, rho, log_prior)
+    terms = gaussian_nll_terms(target[:, :, None], mu, log_std, rho)
+    best_component = (
+        terms.sum(dim=-1) / h - log_prior
+    ).min(dim=-1).values.mean()
+    assert float(mixture) <= float(best_component) + 1e-6
 
 
 def test_trajectron_train_and_predict(tiny_data):

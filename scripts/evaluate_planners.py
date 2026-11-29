@@ -67,7 +67,7 @@ def main() -> None:
     )
     parser.add_argument("--agents", type=int, default=C.DEFAULT_AGENTS)
     parser.add_argument("--arena", type=float, default=C.ARENA_SIZE)
-    parser.add_argument("--trials", type=int, default=16)
+    parser.add_argument("--trials", type=int, default=32)
     parser.add_argument("--seed-start", type=int, default=100)
     parser.add_argument("--max-steps", type=int, default=4000)
     parser.add_argument("--lambda-intrusion", type=float, default=1.0)
@@ -75,6 +75,10 @@ def main() -> None:
     parser.add_argument(
         "--lambda-offroad", type=float, default=C.LAMBDA_OFFROAD,
         help="weight on the road-margin deficit in J",
+    )
+    parser.add_argument(
+        "--lambda-blind", type=float, default=C.LAMBDA_BLIND,
+        help="weight on predicted blindspot exposure",
     )
     parser.add_argument("--lambda-sweep", type=float, nargs="+",
                         default=[0.0, 0.5, 1.0, 2.0, 5.0])
@@ -105,20 +109,23 @@ def main() -> None:
             FixedRadiusPlanner(use_oracle=True)
         ),
         "MPC + perfect trajectory forecasting": JointPlanner(
-            oracle=True, lambda_offroad=args.lambda_offroad
+            oracle=True, lambda_offroad=args.lambda_offroad,
+            lambda_blind=args.lambda_blind,
         ),
     }
     if args.baselines_only:
         predictors = {}
     for name, predictor in predictors.items():
         planners[f"joint planner ({name})"] = JointPlanner(
-            predictor=predictor, lambda_offroad=args.lambda_offroad
+            predictor=predictor, lambda_offroad=args.lambda_offroad,
+            lambda_blind=args.lambda_blind,
         )
     if "diffusion" in predictors:
         planners["joint planner (diffusion + safety diffusion)"] = JointPlanner(
             predictor=predictors["diffusion"],
             safety_diffusion=True,
             lambda_offroad=args.lambda_offroad,
+            lambda_blind=args.lambda_blind,
         )
 
     print(f"\n=== planner comparison (M={args.agents}, {len(seeds)} trials) ===")
@@ -141,6 +148,7 @@ def main() -> None:
                     lambda_intrusion=lam,
                     lambda_freeze=args.lambda_freeze,
                     lambda_offroad=args.lambda_offroad,
+                    lambda_blind=args.lambda_blind,
                     hard_filter=guarded,
                 )
                 report = list(
@@ -165,6 +173,7 @@ def main() -> None:
             lambda_intrusion=args.lambda_intrusion,
             lambda_freeze=args.lambda_freeze,
             lambda_offroad=args.lambda_offroad,
+            lambda_blind=args.lambda_blind,
         )
         failures = collect_failure_cases(
             planner, range(args.seed_start, args.seed_start + args.failure_scan),
@@ -184,6 +193,7 @@ def main() -> None:
         "lambda_intrusion": args.lambda_intrusion,
         "lambda_freeze": args.lambda_freeze,
         "lambda_offroad": args.lambda_offroad,
+        "lambda_blind": args.lambda_blind,
         "planners": {name: r.to_json() for name, r in reports.items()},
         "lambda_sweep": {
             series: {

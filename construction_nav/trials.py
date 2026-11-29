@@ -39,6 +39,14 @@ class TrialResult:
     # Distinct contact episodes, summed over agents: an agent that stays inside
     # the hard radius for ten steps contributes one, not ten.
     n_collision_events: int = 0
+    # Agent-agent overlap is reported, not corrected: pure ORCA has no
+    # positional sweep at dt = 0.5 s.
+    n_agent_overlap_steps: int = 0
+    n_agent_overlap_events: int = 0
+    max_agent_penetration: float = 0.0
+    blindspot_time: float = 0.0
+    blindspot_integral: float = 0.0
+    n_blindspot_entries: int = 0
 
     @property
     def collided(self) -> bool:
@@ -98,6 +106,12 @@ def run_trial(
         offroad_time=float(summary["offroad_time"]),
         goals_reached=int(env.robot.goals_reached),
         n_collision_events=int(summary["n_collision_events"]),
+        n_agent_overlap_steps=int(summary["n_agent_overlap_steps"]),
+        n_agent_overlap_events=int(summary["n_agent_overlap_events"]),
+        max_agent_penetration=float(summary["max_agent_penetration"]),
+        blindspot_time=float(summary["blindspot_time"]),
+        blindspot_integral=float(summary["blindspot_integral"]),
+        n_blindspot_entries=int(summary["n_blindspot_entries"]),
     )
     if return_env:
         return result, env
@@ -152,6 +166,44 @@ class PlannerReport:
         return self._mean("offroad_time")
 
     @property
+    def mean_agent_overlap_steps(self) -> float:
+        return self._mean("n_agent_overlap_steps")
+
+    @property
+    def mean_agent_overlap_events(self) -> float:
+        return self._mean("n_agent_overlap_events")
+
+    @property
+    def mean_max_agent_penetration(self) -> float:
+        return self._mean("max_agent_penetration")
+
+    @property
+    def mean_blindspot_time(self) -> float:
+        return self._mean("blindspot_time")
+
+    @property
+    def mean_blindspot_integral(self) -> float:
+        return self._mean("blindspot_integral")
+
+    @property
+    def total_blindspot_entries(self) -> int:
+        return int(sum(t.n_blindspot_entries for t in self.trials))
+
+    def bootstrap_ci(
+        self, attr: str, n_boot: int = 2000, seed: int = 0, level: float = 0.95
+    ) -> tuple[float, float]:
+        """Percentile bootstrap interval for the per-trial mean of ``attr``."""
+        values = np.array([float(getattr(t, attr)) for t in self.trials], float)
+        if values.size < 2:
+            mean = float(values.mean()) if values.size else 0.0
+            return mean, mean
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, values.size, size=(n_boot, values.size))
+        means = values[idx].mean(axis=1)
+        lo, hi = np.percentile(means, [(1 - level) * 50, 100 - (1 - level) * 50])
+        return float(lo), float(hi)
+
+    @property
     def n_collisions(self) -> int:
         """Total contact episodes over all trials (the headline count)."""
         return int(sum(t.n_collision_events for t in self.trials))
@@ -175,6 +227,18 @@ class PlannerReport:
             "mean_freeze_time": self.mean_freeze_time,
             "mean_offroad_integral": self.mean_offroad_integral,
             "mean_offroad_time": self.mean_offroad_time,
+            "mean_agent_overlap_steps": self.mean_agent_overlap_steps,
+            "mean_agent_overlap_events": self.mean_agent_overlap_events,
+            "mean_max_agent_penetration": self.mean_max_agent_penetration,
+            "mean_blindspot_time": self.mean_blindspot_time,
+            "mean_blindspot_integral": self.mean_blindspot_integral,
+            "n_blindspot_entries": self.total_blindspot_entries,
+            "ci": {
+                "J": self.bootstrap_ci("J"),
+                "travel_time": self.bootstrap_ci("travel_time"),
+                "intrusion_integral": self.bootstrap_ci("intrusion_integral"),
+                "blindspot_time": self.bootstrap_ci("blindspot_time"),
+            },
             "trials": [t.__dict__ for t in self.trials],
         }
 
@@ -208,7 +272,9 @@ def evaluate_planners(
             f"{name:<32} success {report.success_rate:5.1%}  "
             f"J {report.mean_J:7.2f}  T {report.mean_travel_time:5.1f}s  "
             f"intrusion {report.mean_intrusion:6.2f}  "
-            f"contacts {report.n_collisions} ({report.n_collision_steps} steps)"
+            f"contacts {report.n_collisions} ({report.n_collision_steps} steps)  "
+            f"agent-overlap {report.mean_agent_overlap_steps:5.1f} steps  "
+            f"blindspot {report.mean_blindspot_time:5.1f}s"
         )
     return reports
 

@@ -35,6 +35,7 @@ import numpy as np
 
 from construction_nav import config as C
 from construction_nav.dynamics import unicycle_step, wrap_angle
+from construction_nav.perception import default_profile
 from construction_nav.env import ConstructionEnv
 from construction_nav.planner.base import (
     Planner,
@@ -52,6 +53,7 @@ class Manoeuvre:
     command: tuple[float, float]     # first (v, omega)
     speed: float                     # nominal speed of the manoeuvre
     freeze: bool                     # manoeuvre is (nearly) stationary
+    kind: str = "route"              # route / slow / offset / stop / escape_*
 
 
 class JointPlanner(Planner):
@@ -66,6 +68,7 @@ class JointPlanner(Planner):
         lambda_intrusion: float = 1.0,
         lambda_freeze: float = 0.5,
         lambda_offroad: float = C.LAMBDA_OFFROAD,
+        lambda_blind: float = C.LAMBDA_BLIND,
         hard_filter: bool = True,
         hard_mass_tolerance: float = 0.2,
         guard_factor: float = 0.5,
@@ -81,6 +84,7 @@ class JointPlanner(Planner):
         self.lambda_intrusion = lambda_intrusion
         self.lambda_freeze = lambda_freeze
         self.lambda_offroad = lambda_offroad
+        self.lambda_blind = float(lambda_blind)
         self.hard_filter = hard_filter
         self.hard_mass_tolerance = hard_mass_tolerance
         self.guard_factor = guard_factor
@@ -90,6 +94,8 @@ class JointPlanner(Planner):
         self._label = label
         self.last_cost: float | None = None
         self.last_infeasible: bool = False
+        self.last_blind_exposure: float = 0.0
+        self.last_label: str = "route"
 
     # -- naming ------------------------------------------------------------
 
@@ -181,12 +187,21 @@ class JointPlanner(Planner):
                 )
                 desired = rot @ base * (env.layout.robot_speed * scale)
                 path, commands = self._integrate(env, desired, steps)
+                if scale <= 1e-6:
+                    kind = "stop"
+                elif abs(offset) > 1e-9:
+                    kind = "offset"
+                elif scale < 1.0 - 1e-9:
+                    kind = "slow"
+                else:
+                    kind = "route"
                 out.append(
                     Manoeuvre(
                         path=path,
                         command=(float(commands[0, 0]), float(commands[0, 1])),
                         speed=float(env.layout.robot_speed * scale),
                         freeze=scale <= 1e-6,
+                        kind=kind,
                     )
                 )
 
@@ -212,6 +227,7 @@ class JointPlanner(Planner):
                         command=(0.0, float(commands[0, 1])),
                         speed=0.0,
                         freeze=True,
+                        kind="escape_turn",
                     )
                 )
             for offset in (-90.0, -60.0, 60.0, 90.0):
@@ -229,6 +245,7 @@ class JointPlanner(Planner):
                         command=(float(commands[0, 0]), float(commands[0, 1])),
                         speed=0.6 * env.layout.robot_speed,
                         freeze=False,
+                        kind="escape_arc",
                     )
                 )
         return out
@@ -241,14 +258,42 @@ class JointPlanner(Planner):
         candidate: Manoeuvre,
         samples: np.ndarray,
         weights: np.ndarray,
-    ) -> tuple[float, float, float]:
-        """Return ``(cost, expected hard violation, violating mode mass)``."""
+    ) -> tuple[float, float, float, float]:
+        """Return ``(cost, hard, hard_mass, blind_exposure)``."""
         steps = candidate.path.shape[0]
         robot_path = candidate.path                        # (Hp, 2)
         modes = np.transpose(samples[:, :, :steps, :], (1, 2, 0, 3))  # (K, Hp, M, 2)
 
         delta = robot_path[None, :, None, :] - modes        # (K, Hp, M, 2)
         dist = np.linalg.norm(delta, axis=-1)               # (K, Hp, M)
+
+        # Predicted heading per mode and step, from successive predicted poses.
+        agent_modes = samples[:, :, :steps, :]              # (M, K, Hp, 2)
+        agent_pos = np.array([a.pos for a in env.scene.agents], dtype=float)
+        k_modes = agent_modes.shape[1]
+        start = np.broadcast_to(
+            agent_pos[:, None, None, :], (len(agent_pos), k_modes, 1, 2)
+        )
+        previous = np.concatenate(
+            [start, agent_modes[:, :, :-1, :]], axis=2
+        )
+        heading = agent_modes - previous                    # (M, K, Hp, 2)
+        heading = np.transpose(heading, (1, 2, 0, 3))       # (K, Hp, M, 2)
+        bearing = np.arctan2(delta[..., 1], delta[..., 0])
+        heading_angle = np.arctan2(heading[..., 1], heading[..., 0])
+        profiles = [
+            a.profile or default_profile(a.kind, env.layout, a.carrying)
+            for a in env.scene.agents
+        ]
+        occlusion = np.zeros_like(dist)
+        for m, profile in enumerate(profiles):
+            visibility = profile.visibility_array(
+                dist[:, :, m], bearing[:, :, m] - heading_angle[:, :, m]
+            )
+            occlusion[:, :, m] = 1.0 - visibility
+        risk = np.array(
+            [1.0 if a.kind == "vehicle" else 0.6 for a in env.scene.agents]
+        )[None, None, :]
 
         d_s = np.array([a.D_S for a in env.scene.agents], float)[None, None, :]
         d_c = np.array([a.D_C for a in env.scene.agents], float)[None, None, :]
@@ -262,6 +307,7 @@ class JointPlanner(Planner):
         # the mass rather than a single sample keeps a low-weight outlier mode
         # from freezing the planner.
         hard_mass = float(np.sum((h_s < 0.0) * w))
+        blind_exposure = float(np.sum(occlusion * w * risk)) * env.dt
 
         goal = env.robot.goal
         start_d = float(np.linalg.norm(goal - robot_path[0]))
@@ -279,8 +325,9 @@ class JointPlanner(Planner):
             + self.lambda_intrusion * soft
             + self.lambda_freeze * freeze
             + self.lambda_offroad * offroad
+            + self.lambda_blind * blind_exposure
         )
-        return cost, hard, hard_mass
+        return cost, hard, hard_mass, blind_exposure
 
     # -- reactive hard-constraint guard -----------------------------------
 
@@ -308,21 +355,23 @@ class JointPlanner(Planner):
         scored = [(self._score(env, c, samples, weights), c) for c in candidates]
 
         feasible = [
-            (cost, c)
-            for (cost, hard, mass), c in scored
+            (cost, c, blind)
+            for (cost, hard, mass, blind), c in scored
             if mass <= self.hard_mass_tolerance
         ]
         if feasible:
-            cost, chosen = min(feasible, key=lambda t: t[0])
+            cost, chosen, blind = min(feasible, key=lambda t: t[0])
             self.last_infeasible = False
         else:
             # No manoeuvre is safe under enough predicted modes: maximise
             # clearance (equivalently, minimise the hard violation) rather than
             # progress.
-            (cost, _hard, _mass), chosen = min(scored, key=lambda t: t[0][1])
+            (cost, _hard, _mass, blind), chosen = min(scored, key=lambda t: t[0][1])
             self.last_infeasible = True
 
         self.last_cost = float(cost)
+        self.last_blind_exposure = float(blind)
+        self.last_label = str(chosen.kind)
         v, omega = chosen.command
         if self.hard_filter:
             v, omega = self._guard(env, v, omega)
