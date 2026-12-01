@@ -34,6 +34,13 @@ class RobotariumResult:
     robotarium_poses: np.ndarray           # (3, N, T) raw Robotarium poses
     site_trajectories: np.ndarray          # (N, T, 2) in construction metres
     validation: dict = field(default_factory=dict)
+    #: Control-loop timestep (Robotarium's ``TIME_STEP``), so ``t`` is
+    #: interpretable and comparable with other clocks.
+    dt: float = 0.0
+    #: Number of control steps; ``steps`` additionally counts the initial pose.
+    loop_steps: int = 0
+    #: Planner decision period (seconds); ``dt`` is the integration timestep.
+    plan_dt: float = 0.0
 
 
 def run_robotarium_trial(
@@ -46,11 +53,20 @@ def run_robotarium_trial(
     skip_initialization: bool | None = None,
     report_errors: bool = False,
     overlay: Callable | None = None,
+    plan_dt: float = C.DT,
+    overlay_every: int = 3,
 ) -> RobotariumResult:
     """Run one construction-site trial on the Robotarium.
 
     ``planner`` is a callable ``(env) -> (v, omega)`` in construction units; the
     default is the environment's built-in goal-seeking controller.
+
+    ``plan_dt`` is the planner's decision period (seconds). The bridge integrates
+    at the platform timestep (``rps.TIME_STEP``), but learned planners and their
+    predictors are trained on ``C.DT``-spaced histories and 8 s horizons. The
+    planner is therefore called every ``plan_dt`` and its command held in
+    between, and it receives an observation whose history frames are sampled at
+    ``plan_dt``.
 
     ``overlay`` is an optional callable ``(axes, transform, scene)`` used to draw
     the worksite into the simulator's figure. The Robotarium projects that figure
@@ -102,11 +118,31 @@ def run_robotarium_trial(
         },
     )
     if overlay is not None:
-        _draw_overlay(rps, overlay, transform, scene)
+        overlay_update = _draw_overlay(rps, overlay, transform, scene)
+    else:
+        overlay_update = None
     barrier = create_uni_barrier_certificate() if barrier_mode != "none" else None
 
     # The Robotarium owns time (TIME_STEP); keep the environment in sync.
     env = ConstructionEnv(scene, dt=rps.TIME_STEP)
+    if overlay_update is not None:
+        overlay_update(env)
+    plan_dt = float(plan_dt)
+    hold = max(1, int(round(plan_dt / env.dt)))
+    hist_len = C.HISTORY_STEPS
+    # Planner-cadence history, sampled every ``hold`` platform steps.
+    plan_robot_hist: list[np.ndarray] = []
+    plan_agent_hist: list[list[np.ndarray]] = [[] for _ in scene.agents]
+    last_cmd: tuple[float, float] = (0.0, 0.0)
+
+    def _pad(seq: list[np.ndarray]) -> np.ndarray:
+        seq = seq[-hist_len:]
+        if not seq:
+            seq = [np.zeros(2)]
+        pad = hist_len - len(seq)
+        if pad > 0:
+            seq = [seq[0]] * pad + list(seq)
+        return np.array(seq, dtype=float)
 
     poses_log: list[np.ndarray] = []
     site_log: list[np.ndarray] = []
@@ -117,13 +153,34 @@ def run_robotarium_trial(
     _sync(env, poses, transform)
     poses_log.append(poses.copy())
     site_log.append(transform.to_site(poses[:2, :].T))
+    plan_robot_hist.append(env.robot.pos.copy())
+    for k, agent in enumerate(env.scene.agents):
+        plan_agent_hist[k].append(agent.pos.copy())
+    plan_callable = planner is not None and hasattr(planner, "plan_dt")
 
-    for _ in range(max_steps):
-        # 1. Commands in construction units.
+    for step in range(max_steps):
+        # 1. Commands in construction units. The planner runs at its own
+        #    cadence; its command is held between decisions.
         if planner is None:
             robot_cmd = env.default_robot_command()
+        elif step % hold == 0:
+            if step > 0:
+                plan_robot_hist.append(env.robot.pos.copy())
+                for k, agent in enumerate(env.scene.agents):
+                    plan_agent_hist[k].append(agent.pos.copy())
+            if plan_callable:
+                obs = env.observe()
+                obs.dt = plan_dt
+                obs.robot_history = _pad(plan_robot_hist)
+                obs.histories = np.stack(
+                    [_pad(h) for h in plan_agent_hist], axis=0
+                )
+                robot_cmd = planner(env, observation=obs)
+            else:
+                robot_cmd = planner(env)
+            last_cmd = (float(robot_cmd[0]), float(robot_cmd[1]))
         else:
-            robot_cmd = planner(env)
+            robot_cmd = last_cmd
         # Agents build their ORCA constraints from one frozen snapshot, and need
         # the robot's velocity for this step to treat it as a moving neighbour.
         env.robot.speed = float(robot_cmd[0])
@@ -160,9 +217,14 @@ def run_robotarium_trial(
 
         _sync(env, poses, transform, robot_speed=float(robot_cmd[0]))
         info = env.log_step(robot_speed=robot_cmd[0])
+        if overlay_update is not None and step % max(overlay_every, 1) == 0:
+            overlay_update(env)
         if info.robot_reached_goal:
-            reached = True
-            break
+            # Same itinerary rule as the site-frame trials: continue to the next
+            # goal in the robot's plan and only stop after the last one.
+            if not env.advance_robot_goal():
+                reached = True
+                break
 
     # Stop every robot before handing control back to the platform. On hardware
     # this prevents the last commanded velocity from continuing after the script
@@ -182,6 +244,9 @@ def run_robotarium_trial(
         robotarium_poses=np.stack(poses_log, axis=2),
         site_trajectories=np.stack(site_log, axis=1),
         validation=validation,
+        dt=float(env.dt),
+        loop_steps=max(len(poses_log) - 1, 0),
+        plan_dt=plan_dt,
     )
 
 
@@ -208,19 +273,20 @@ def _construct_robotarium(cls, kwargs: dict):
         return cls(**headless)
 
 
-def _draw_overlay(rps, overlay: Callable, transform, scene) -> None:
-    """Apply ``overlay`` to the simulator's axes, if it created one."""
+def _draw_overlay(rps, overlay: Callable, transform, scene):
+    """Apply ``overlay`` to the simulator's axes and return its updater."""
     axes = getattr(rps, "_axes_handle", None)
     if axes is None:
-        return
+        return None
     try:
-        overlay(axes, transform, scene)
+        return overlay(axes, transform, scene)
     except Exception as exc:  # noqa: BLE001 - rendering must not abort the run
         warnings.warn(
             "Arena-floor overlay could not be drawn "
             f"({type(exc).__name__}: {exc}); continuing without it.",
             RuntimeWarning,
         )
+        return None
 
 
 def _sync(

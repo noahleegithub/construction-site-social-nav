@@ -56,9 +56,17 @@ def test_offroad_integral_zero_on_route_and_positive_off_it():
 def test_navigation_cost_includes_offroad_term():
     base = metrics.navigation_cost(10.0, 2.0, 1.0)
     with_offroad = metrics.navigation_cost(
-        10.0, 2.0, 1.0, offroad_integral=3.0, lambda_offroad=2.0
+        10.0, 2.0, 1.0, offroad_time=3.0, lambda_offroad=2.0
     )
     assert with_offroad == pytest.approx(base + 6.0)
+
+
+def test_navigation_cost_blind_credit_is_smaller_than_penalty():
+    blind = metrics.navigation_cost(10.0, 0.0, 0.0, blind_time=4.0)
+    seen = metrics.navigation_cost(10.0, 0.0, 0.0, seen_time=4.0)
+    assert blind == pytest.approx(14.0)
+    assert seen == pytest.approx(10.0 - 0.25 * 4.0)
+    assert blind > 10.0 > seen
 
 
 def test_summarize_trial_reports_offroad_terms():

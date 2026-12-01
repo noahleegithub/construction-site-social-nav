@@ -13,12 +13,13 @@ model-predictive controller:
    unicycle along the robot's graph route at several speed scales and heading
    offsets, plus a turn-in-place escape candidate for the case where an agent has
    walked into a stopped robot's safety radius.
-3. **Score.** Each manoeuvre is scored with the Eq. (3) ingredients against every
-   predicted mode, using the *per-type* ``D_S`` / ``D_C``: a progress term (a
-   travel-time proxy), the soft safety integral ``lambda_1 * sum max(0, -h_C)``,
-   the freeze penalty ``lambda_2 * T_freeze``, the off-road deficit
-   ``lambda_3 * max(0, margin - road_margin)``, and a mode-mass-gated
-   hard-constraint test.
+3. **Score.** Each manoeuvre is scored with the same time budget the trials
+   report, using the *per-type* ``D_S`` / ``D_C``: progress measured in seconds
+   (``horizon - progress / v_nominal``), the smoothed safety occupancy
+   ``lambda_s * integral sum max(0, 1 - (d / D_C)^2)``, the freeze time
+   ``lambda_f * T_freeze``, the time truly off the road ``lambda_r * T_offroad``,
+   the signed blind/seen time ``lambda_b * (T_blind - beta * T_seen)``, and a
+   mode-mass-gated hard-constraint test.
 4. **Filter.** The chosen command is passed through a reactive clearance guard
    that scales the speed to zero as the robot approaches ``D_S`` -- this enforces
    the hard constraint against the *real* state even when the forecast is wrong.
@@ -35,7 +36,12 @@ import numpy as np
 
 from construction_nav import config as C
 from construction_nav.dynamics import unicycle_step, wrap_angle
-from construction_nav.perception import default_profile
+from construction_nav.perception import (
+    BLIND,
+    SEEN,
+    default_profile,
+    visibility_state_array,
+)
 from construction_nav.env import ConstructionEnv
 from construction_nav.planner.base import (
     Planner,
@@ -65,10 +71,11 @@ class JointPlanner(Planner):
         plan_horizon: int = 8,
         speed_scales: tuple[float, ...] = (1.0, 0.6, 0.3, 0.0),
         heading_offsets_deg: tuple[float, ...] = (-25.0, 0.0, 25.0),
-        lambda_intrusion: float = 1.0,
+        lambda_safety: float = C.LAMBDA_SAFETY,
         lambda_freeze: float = 0.5,
         lambda_offroad: float = C.LAMBDA_OFFROAD,
         lambda_blind: float = C.LAMBDA_BLIND,
+        beta_seen: float = C.BETA_SEEN,
         hard_filter: bool = True,
         hard_mass_tolerance: float = 0.2,
         guard_factor: float = 0.5,
@@ -76,15 +83,21 @@ class JointPlanner(Planner):
         safety_margin: float = 0.0,
         oracle: bool = False,
         label: str | None = None,
+        plan_dt: float = C.DT,
     ) -> None:
         self.predictor = predictor
         self.plan_horizon = plan_horizon
+        #: Planning timestep. Decoupled from ``env.dt`` so the same planner can
+        #: run on the Robotarium bridge (where the integrator uses ~1/30 s) while
+        #: still planning 0.5 s steps that match the trained predictors.
+        self.plan_dt = float(plan_dt)
         self.speed_scales = tuple(speed_scales)
         self.heading_offsets = np.deg2rad(np.asarray(heading_offsets_deg, dtype=float))
-        self.lambda_intrusion = lambda_intrusion
+        self.lambda_safety = lambda_safety
         self.lambda_freeze = lambda_freeze
         self.lambda_offroad = lambda_offroad
         self.lambda_blind = float(lambda_blind)
+        self.beta_seen = float(beta_seen)
         self.hard_filter = hard_filter
         self.hard_mass_tolerance = hard_mass_tolerance
         self.guard_factor = guard_factor
@@ -95,6 +108,9 @@ class JointPlanner(Planner):
         self.last_cost: float | None = None
         self.last_infeasible: bool = False
         self.last_blind_exposure: float = 0.0
+        self.last_safety_time: float = 0.0
+        self.last_blind_time: float = 0.0
+        self.last_seen_time: float = 0.0
         self.last_label: str = "route"
 
     # -- naming ------------------------------------------------------------
@@ -122,17 +138,20 @@ class JointPlanner(Planner):
         path, _ = self._integrate(env, desired, self.horizon)
         return path
 
-    def _agent_modes(self, env: ConstructionEnv) -> tuple[np.ndarray, np.ndarray]:
+    def _agent_modes(
+        self, env: ConstructionEnv, observation=None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(samples (M, K, H, 2), weights (M, K))`` in site metres."""
         m = len(env.scene.agents)
         if self.oracle:
-            futures = oracle_futures(env, self.horizon)
+            futures = oracle_futures(env, self.horizon, self.plan_dt)
             return futures[:, None], np.ones((m, 1))
 
+        obs = observation if observation is not None else env.observe()
         if self.safety_diffusion and hasattr(self.predictor, "sample_joint"):
             ds = np.array([a.D_S for a in env.scene.agents], dtype=float)
             joint = self.predictor.sample_joint(
-                env.observe(),
+                obs,
                 robot_plan=self._nominal_plan(env),
                 ds_agents=ds,
                 safety_margin=self.safety_margin,
@@ -141,7 +160,7 @@ class JointPlanner(Planner):
             agent_samples = np.transpose(joint[:, :m], (1, 0, 2, 3))  # (M, K, H, 2)
             return agent_samples, np.full((m, k), 1.0 / k)
 
-        out = self.predictor.predict(env.observe())
+        out = self.predictor.predict(obs)
         if out.samples is not None:
             return out.samples, out.weights
         return out.mean[:, None], np.ones((m, 1))
@@ -157,7 +176,7 @@ class JointPlanner(Planner):
         commands = np.zeros((steps, 2))
         for i in range(steps):
             v, omega = unicycle_command(pos, theta, desired_velocity, env.layout.robot_speed)
-            pos, theta = unicycle_step(pos, theta, v, omega, env.dt)
+            pos, theta = unicycle_step(pos, theta, v, omega, self.plan_dt)
             path[i] = pos
             commands[i] = (v, omega)
         return path, commands
@@ -171,7 +190,7 @@ class JointPlanner(Planner):
         path = np.zeros((steps, 2))
         commands = np.zeros((steps, 2))
         for i in range(steps):
-            pos, theta = unicycle_step(pos, theta, v, omega, env.dt)
+            pos, theta = unicycle_step(pos, theta, v, omega, self.plan_dt)
             path[i] = pos
             commands[i] = (v, omega)
         return path, commands
@@ -258,8 +277,8 @@ class JointPlanner(Planner):
         candidate: Manoeuvre,
         samples: np.ndarray,
         weights: np.ndarray,
-    ) -> tuple[float, float, float, float]:
-        """Return ``(cost, hard, hard_mass, blind_exposure)``."""
+    ) -> tuple[float, float, float, float, float, float, float]:
+        """Return ``(cost, hard, hard_mass, blind_cost, safety_t, blind_t, seen_t)``."""
         steps = candidate.path.shape[0]
         robot_path = candidate.path                        # (Hp, 2)
         modes = np.transpose(samples[:, :, :steps, :], (1, 2, 0, 3))  # (K, Hp, M, 2)
@@ -285,49 +304,67 @@ class JointPlanner(Planner):
             a.profile or default_profile(a.kind, env.layout, a.carrying)
             for a in env.scene.agents
         ]
-        occlusion = np.zeros_like(dist)
-        for m, profile in enumerate(profiles):
-            visibility = profile.visibility_array(
-                dist[:, :, m], bearing[:, :, m] - heading_angle[:, :, m]
-            )
-            occlusion[:, :, m] = 1.0 - visibility
-        risk = np.array(
-            [1.0 if a.kind == "vehicle" else 0.6 for a in env.scene.agents]
-        )[None, None, :]
-
         d_s = np.array([a.D_S for a in env.scene.agents], float)[None, None, :]
         d_c = np.array([a.D_C for a in env.scene.agents], float)[None, None, :]
         h_s = dist**2 - d_s**2
-        h_c = dist**2 - d_c**2
 
         w = np.transpose(weights, (1, 0))[:, None, :]       # (K, 1, M)
-        soft = float(np.sum(np.maximum(0.0, -h_c) * w)) * env.dt
+
+        # Safety: smoothed, D_C-normalised keep-out occupancy in seconds. This
+        # is the same functional the trial metric integrates, so the planner is
+        # optimising exactly what is reported.
+        safety_time = (
+            float(np.sum(np.maximum(0.0, 1.0 - (dist / d_c) ** 2) * w)) * self.plan_dt
+        )
+
+        # Blind / seen: only while the candidate moves through the agent's
+        # interaction zone, using the shared env/perception predicate.
+        moving = candidate.speed > C.ROBOT_MOVE_EPS
+        blind_time = 0.0
+        seen_time = 0.0
+        if moving:
+            interacting = dist < C.BLIND_INTERACT_FRAC * d_c
+            blind = np.zeros(dist.shape, dtype=bool)
+            seen = np.zeros(dist.shape, dtype=bool)
+            for m, profile in enumerate(profiles):
+                state = visibility_state_array(
+                    profile, dist[:, :, m], bearing[:, :, m] - heading_angle[:, :, m]
+                )
+                blind[:, :, m] = state == BLIND
+                seen[:, :, m] = state == SEEN
+            blind_time = float(np.sum((blind & interacting) * w)) * self.plan_dt
+            seen_time = float(np.sum((seen & interacting) * w)) * self.plan_dt
+
         hard = float(np.sum(np.maximum(0.0, -h_s) * w))
         # Probability mass of modes that violate the hard constraint. Gating on
         # the mass rather than a single sample keeps a low-weight outlier mode
         # from freezing the planner.
         hard_mass = float(np.sum((h_s < 0.0) * w))
-        blind_exposure = float(np.sum(occlusion * w * risk)) * env.dt
+        blind_cost = blind_time - self.beta_seen * seen_time
 
         goal = env.robot.goal
         start_d = float(np.linalg.norm(goal - robot_path[0]))
         end_d = float(np.linalg.norm(goal - robot_path[-1]))
         progress = start_d - end_d                          # > 0 towards the goal
 
-        freeze = float(candidate.freeze) * steps * env.dt
-        offroad = 0.0
+        # Progress in seconds: a nominal-speed candidate cancels its own
+        # horizon, so only detours and slow-downs add time.
+        steps_dt = steps * self.plan_dt
+        progress_time = progress / max(env.layout.robot_speed, 1e-6)
+        freeze = float(candidate.freeze) * steps_dt
+        offroad_time = 0.0
         if env.scene.road_map is not None and env.scene.road_map.has_geometry:
-            margin = C.ROAD_MARGIN_FRAC * env.scene.arena_size
             road_margin = env.scene.road_map.road_margin(robot_path)
-            offroad = float(np.sum(np.maximum(0.0, margin - road_margin))) * env.dt
+            offroad_time = float(np.count_nonzero(road_margin < 0.0)) * self.plan_dt
         cost = (
-            -progress
-            + self.lambda_intrusion * soft
+            steps_dt
+            - progress_time
+            + self.lambda_safety * safety_time
             + self.lambda_freeze * freeze
-            + self.lambda_offroad * offroad
-            + self.lambda_blind * blind_exposure
+            + self.lambda_offroad * offroad_time
+            + self.lambda_blind * blind_cost
         )
-        return cost, hard, hard_mass, blind_exposure
+        return cost, hard, hard_mass, blind_cost, safety_time, blind_time, seen_time
 
     # -- reactive hard-constraint guard -----------------------------------
 
@@ -346,31 +383,40 @@ class JointPlanner(Planner):
 
     # -- planning ----------------------------------------------------------
 
-    def __call__(self, env: ConstructionEnv) -> tuple[float, float]:
+    def __call__(
+        self, env: ConstructionEnv, observation=None
+    ) -> tuple[float, float]:
         if env._robot_reached_goal():
             return 0.0, 0.0
 
-        samples, weights = self._agent_modes(env)
+        samples, weights = self._agent_modes(env, observation=observation)
         candidates = self._manoeuvres(env)
         scored = [(self._score(env, c, samples, weights), c) for c in candidates]
 
         feasible = [
-            (cost, c, blind)
-            for (cost, hard, mass, blind), c in scored
+            (cost, c, (blind_cost, safety_t, blind_t, seen_t))
+            for (cost, hard, mass, blind_cost, safety_t, blind_t, seen_t), c in scored
             if mass <= self.hard_mass_tolerance
         ]
         if feasible:
-            cost, chosen, blind = min(feasible, key=lambda t: t[0])
+            cost, chosen, extras = min(feasible, key=lambda t: t[0])
             self.last_infeasible = False
         else:
             # No manoeuvre is safe under enough predicted modes: maximise
             # clearance (equivalently, minimise the hard violation) rather than
             # progress.
-            (cost, _hard, _mass, blind), chosen = min(scored, key=lambda t: t[0][1])
+            (cost, _hard, _mass, blind_cost, safety_t, blind_t, seen_t), chosen = min(
+                scored, key=lambda t: t[0][1]
+            )
+            extras = (blind_cost, safety_t, blind_t, seen_t)
             self.last_infeasible = True
 
+        blind, safety_t, blind_t, seen_t = extras
         self.last_cost = float(cost)
         self.last_blind_exposure = float(blind)
+        self.last_safety_time = float(safety_t)
+        self.last_blind_time = float(blind_t)
+        self.last_seen_time = float(seen_t)
         self.last_label = str(chosen.kind)
         v, omega = chosen.command
         if self.hard_filter:

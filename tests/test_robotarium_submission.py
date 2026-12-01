@@ -44,6 +44,9 @@ def _result():
     return SimpleNamespace(
         reached_goal=True,
         t=12.5,
+        dt=0.033,
+        plan_dt=0.5,
+        loop_steps=7,
         steps=8,
         n_collision_steps=0,
         robotarium_poses=np.zeros((3, 6, 8)),
@@ -83,7 +86,7 @@ def test_main_uses_hardware_safe_settings(monkeypatch, tmp_path):
     assert kwargs["skip_initialization"] is False
     assert kwargs["barrier_mode"] == "all"
     assert kwargs["show_figure"] is True
-    assert kwargs["overlay"] is submission.draw_site_overlay
+    assert kwargs["overlay"] is submission.draw_floor_overlay
     assert kwargs["report_errors"] is True
     assert kwargs["max_steps"] == submission.MAX_STEPS
     assert isinstance(kwargs["planner"], FixedRadiusPlanner)
@@ -91,9 +94,9 @@ def test_main_uses_hardware_safe_settings(monkeypatch, tmp_path):
     summary = np.load(tmp_path / "robotarium_result.npy")
     assert summary.shape == (1,)
     row = summary[0]
-    assert row["seed"] == 11
-    assert row["num_agents"] == 5
-    assert row["duration_s"] == 120
+    assert row["seed"] == submission.SEED
+    assert row["num_agents"] == submission.NUM_AGENTS
+    assert row["duration_s"] == submission.DURATION_SECONDS
     assert bool(row["reached_goal"]) is True
     assert row["robots_too_close"] == 0
     assert row["robots_outside_boundaries"] == 0

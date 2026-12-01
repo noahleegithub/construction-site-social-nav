@@ -124,7 +124,7 @@ def test_offroad_penalty_reduces_offroad_exposure():
         JointPlanner(oracle=True, lambda_offroad=2.0),
         seed=0, num_agents=5, max_steps=400,
     )
-    assert penalised.offroad_integral < unpenalised.offroad_integral
+    assert penalised.offroad_time < unpenalised.offroad_time
 
 
 def test_run_trial_and_report_aggregate():
@@ -133,7 +133,15 @@ def test_run_trial_and_report_aggregate():
     assert result.reached
     assert result.n_collision_steps == 0
     assert result.travel_time > 0.0
-    assert result.J >= result.travel_time      # lambda_1, lambda_2 >= 0
+    # J is the time budget; the only term that can pull it below travel time is
+    # the small visibility credit.
+    assert result.J == pytest.approx(
+        result.travel_time
+        + C.LAMBDA_SAFETY * result.safety_time
+        + C.LAMBDA_FREEZE * result.freeze_time
+        + C.LAMBDA_OFFROAD * result.offroad_time
+        + C.LAMBDA_BLIND * (result.blindspot_time - C.BETA_SEEN * result.seen_time)
+    )
 
     reports = evaluate_planners(
         {"oracle": JointPlanner(oracle=True)}, seeds=(0, 1), num_agents=5,
@@ -190,3 +198,30 @@ def test_conditioned_diffusion_respects_hard_constraints():
     # The robot row (last entity) is projected onto the safe set w.r.t. the agent.
     dist = (samples[:, -1] - samples[:, 0]).norm(dim=-1)   # (K, H)
     assert float(dist.min()) >= 0.2 - 1e-3
+
+
+def test_score_is_a_time_budget_in_seconds():
+    """A stopped candidate pays its horizon plus the freeze surcharge."""
+    env = ConstructionEnv(generate_scene(seed=0, num_agents=5))
+    planner = JointPlanner(oracle=True, lambda_blind=0.0, lambda_offroad=0.0)
+    stop = next(c for c in planner._manoeuvres(env) if c.freeze)
+    samples, weights = planner._agent_modes(env)
+    cost, _hard, _mass, blind_cost, safety, _b, _v = planner._score(
+        env, stop, samples, weights
+    )
+    steps_dt = stop.path.shape[0] * env.dt
+    assert cost - safety - blind_cost == pytest.approx(
+        steps_dt + planner.lambda_freeze * steps_dt
+    )
+
+
+def test_plan_dt_is_decoupled_from_env_dt():
+    """A 4 s candidate stays 4 s even when the integrator runs at 1/30 s."""
+    from construction_nav.env import ConstructionEnv, generate_scene
+
+    env = ConstructionEnv(generate_scene(seed=0, num_agents=5), dt=0.033)
+    planner = JointPlanner(oracle=True, plan_dt=0.5)
+    route = next(c for c in planner._manoeuvres(env) if c.kind == "route")
+    length = float(np.linalg.norm(np.diff(route.path, axis=0), axis=1).sum())
+    # 8 planning steps x 0.5 s x ~1.4 m/s, less turning losses.
+    assert length > 3.0

@@ -21,6 +21,7 @@ from construction_nav.render import (
     STYLE,
     draw_hazard_field,
     draw_highway,
+    draw_keepout,
     draw_workstations,
 )
 
@@ -83,6 +84,20 @@ def plot_trial(
     ax.plot(goal[0], goal[1], marker="*", ms=20, color=STYLE["goal_color"],
             markeredgecolor="black", zorder=9, label="goal")
 
+    # Final-pose keep-out geometry, so the doubled radii are visible on the
+    # trajectory figure too (matching the scene and animation renderers).
+    for agent in scene.agents:
+        draw_keepout(
+            ax, agent.pos, agent.D_S, agent.D_C,
+            color=STYLE[agent.kind]["color"], alpha=0.35,
+            lw_s=0.8, lw_c=0.7, zorder=4,
+        )
+    draw_keepout(
+        ax, robot[-1], env.robot.D_S, env.robot.D_C,
+        color=STYLE["robot_color"], alpha=0.9, lw_s=1.4, lw_c=1.0, zorder=8,
+        labels=("robot $D_S$", "robot $D_C$"),
+    )
+
     ax.set_xlim(0, arena)
     ax.set_ylim(0, arena)
     ax.set_aspect("equal")
@@ -106,12 +121,15 @@ def plot_trial(
         "reached": reached_at is not None,
         "t": env.t,
         "travel_time": env.travel_time,
+        "safety_time": env.safety_time,
         "intrusion_integral": env.intrusion_integral,
         "freeze_time": env.freeze_time,
         "n_collision_steps": env.n_collision_steps,
         "n_collision_events": env.n_collision_events,
         "offroad_integral": env.offroad_integral,
         "offroad_time": env.offroad_time,
+        "blindspot_time": env.blindspot_time,
+        "seen_time": env.seen_time,
     }
     return [png, pdf], summary
 

@@ -183,18 +183,18 @@ def plot_planner_comparison(
     out_dir: str | os.PathLike,
     dpi: int = 220,
 ) -> list[Path]:
-    """Grouped bars: collisions, cost ``J``, intrusion and travel time."""
+    """Grouped bars: contacts, cost ``J``, safety time and travel time."""
     names = list(reports)
     order = sorted(names, key=lambda n: reports[n].mean_J)
     colors = [_color(n, i) for i, n in enumerate(order)]
 
     panels = [
         ("contact events (total)", [reports[n].n_collisions for n in order], None),
-        ("cost J", [reports[n].mean_J for n in order], "J"),
+        ("cost J (s)", [reports[n].mean_J for n in order], "J"),
         (
-            "intrusion integral",
-            [reports[n].mean_intrusion for n in order],
-            "intrusion_integral",
+            "safety time (s)",
+            [reports[n].mean_safety_time for n in order],
+            "safety_time",
         ),
         (
             "travel time (s)",
@@ -202,14 +202,14 @@ def plot_planner_comparison(
             "travel_time",
         ),
         (
-            "off-road integral (m·s)",
-            [getattr(reports[n], "mean_offroad_integral", 0.0) for n in order],
-            None,
+            "off-road time (s)",
+            [getattr(reports[n], "mean_offroad_time", 0.0) for n in order],
+            "offroad_time",
         ),
         (
-            "blindspot time (s)",
-            [getattr(reports[n], "mean_blindspot_time", 0.0) for n in order],
-            "blindspot_time",
+            "blind minus seen time (s)",
+            [getattr(reports[n], "mean_blind_cost", 0.0) for n in order],
+            "blind_cost",
         ),
     ]
     fig, axes = plt.subplots(3, 2, figsize=(12.5, 10.5))
@@ -251,10 +251,10 @@ def plot_lambda_sweep(
     out_dir: str | os.PathLike,
     dpi: int = 220,
 ) -> list[Path]:
-    """Cost / intrusion / travel time as the intrusion weight ``lambda_1`` varies.
+    """Cost / safety time / travel time as the safety weight ``lambda_s`` varies.
 
     ``sweeps`` maps a series label (e.g. "with safety filter") to its own
-    ``{lambda_1: report}`` mapping, so the soft-term trade-off can be shown with
+    ``{lambda_s: report}`` mapping, so the safety-time trade-off can be shown with
     and without the reactive hard-constraint filter.
     """
     fig, axes = plt.subplots(1, 4, figsize=(16, 4.0))
@@ -264,17 +264,17 @@ def plot_lambda_sweep(
         color = FALLBACK[j % len(FALLBACK)]
         for ax, (title, attr) in zip(
             axes,
-            (("cost J", "mean_J"), ("intrusion integral", "mean_intrusion"),
+            (("cost J (s)", "mean_J"), ("safety time (s)", "mean_safety_time"),
              ("travel time (s)", "mean_travel_time"),
-             ("off-road integral (m·s)", "mean_offroad_integral")),
+             ("off-road time (s)", "mean_offroad_time")),
         ):
             ax.plot(lambdas, [getattr(r, attr, 0.0) for r in reports], "o-",
                     color=color, label=label)
-            ax.set_xlabel(r"$\lambda_1$")
+            ax.set_xlabel(r"$\lambda_s$")
             ax.set_title(title)
             ax.grid(alpha=0.3)
     axes[0].legend(fontsize=8)
-    fig.suptitle(r"Intrusion-weight sweep (joint diffusion planner)", y=1.03)
+    fig.suptitle(r"Safety-weight sweep (joint diffusion planner)", y=1.03)
     return _save(fig, out_dir, "lambda_sweep", dpi=dpi)
 
 
@@ -343,7 +343,7 @@ def plot_failure_cases(
         ax.set_title(
             f"seed={result.seed}  reached={result.reached}  "
             f"contact events={result.n_collision_events}  "
-            f"intrusion={result.intrusion_integral:.1f}",
+            f"safety={result.safety_time:.1f}s",
             fontsize=10,
         )
         ax.legend(fontsize=8, loc="upper left")

@@ -1,11 +1,10 @@
 """Randomized-trial evaluation of robot planners (design Section 5).
 
 Runs a planner on a batch of randomized construction sites and aggregates the
-Eq. (3) cost ``J = T_travel + lambda_1 * integral(max(0, -h_C))
-+ lambda_2 * T_freeze + lambda_3 * offroad_integral`` together with success,
-collision, freeze, and off-road statistics. Used by
-``scripts/evaluate_planners.py`` for the planner comparison, the ``lambda_1``
-sweep and the failure-case study.
+time-budget cost ``J = T_travel + lambda_s * T_safety + lambda_f * T_freeze
++ lambda_r * T_offroad + lambda_b * (T_blind - beta * T_seen)``, where every
+term is in seconds. Used by ``scripts/evaluate_planners.py`` for the planner
+comparison, the ``lambda`` sweeps and the failure-case study.
 """
 
 from __future__ import annotations
@@ -47,6 +46,12 @@ class TrialResult:
     blindspot_time: float = 0.0
     blindspot_integral: float = 0.0
     n_blindspot_entries: int = 0
+    #: Smoothed D_C occupancy in seconds (the J safety term).
+    safety_time: float = 0.0
+    #: Agent-seconds spent passing inside an agent's visible sector while moving.
+    seen_time: float = 0.0
+    #: Signed blind/seen time used in J: blind_time - beta * seen_time.
+    blind_cost: float = 0.0
 
     @property
     def collided(self) -> bool:
@@ -71,9 +76,11 @@ def run_trial(
     num_agents: int = C.DEFAULT_AGENTS,
     arena: float = C.ARENA_SIZE,
     max_steps: int = DEFAULT_MAX_STEPS,
-    lambda_intrusion: float = 1.0,
+    lambda_safety: float = 1.0,
     lambda_freeze: float = 0.5,
     lambda_offroad: float | None = None,
+    lambda_blind: float | None = None,
+    beta_seen: float | None = None,
     return_env: bool = False,
 ) -> TrialResult | tuple[TrialResult, ConstructionEnv]:
     """Run one closed-loop trial and summarise it.
@@ -92,7 +99,10 @@ def run_trial(
             if not env.advance_robot_goal():
                 reached = True
                 break
-    summary = summarize_trial(env, lambda_intrusion, lambda_freeze, lambda_offroad)
+    summary = summarize_trial(
+        env, lambda_safety, lambda_freeze, lambda_offroad,
+        lambda_blind=lambda_blind, beta_seen=beta_seen,
+    )
     result = TrialResult(
         seed=int(seed),
         num_agents=int(num_agents),
@@ -112,6 +122,11 @@ def run_trial(
         blindspot_time=float(summary["blindspot_time"]),
         blindspot_integral=float(summary["blindspot_integral"]),
         n_blindspot_entries=int(summary["n_blindspot_entries"]),
+        safety_time=float(summary["safety_time"]),
+        seen_time=float(summary["seen_time"]),
+        blind_cost=float(
+            summary["blindspot_time"] - C.BETA_SEEN * summary["seen_time"]
+        ),
     )
     if return_env:
         return result, env
@@ -152,6 +167,18 @@ class PlannerReport:
     @property
     def mean_intrusion(self) -> float:
         return self._mean("intrusion_integral")
+
+    @property
+    def mean_safety_time(self) -> float:
+        return self._mean("safety_time")
+
+    @property
+    def mean_seen_time(self) -> float:
+        return self._mean("seen_time")
+
+    @property
+    def mean_blind_cost(self) -> float:
+        return self._mean("blind_cost")
 
     @property
     def mean_freeze_time(self) -> float:
@@ -223,6 +250,7 @@ class PlannerReport:
             "n_collision_steps": self.n_collision_steps,
             "mean_J": self.mean_J,
             "mean_travel_time": self.mean_travel_time,
+            "mean_safety_time": self.mean_safety_time,
             "mean_intrusion": self.mean_intrusion,
             "mean_freeze_time": self.mean_freeze_time,
             "mean_offroad_integral": self.mean_offroad_integral,
@@ -231,13 +259,17 @@ class PlannerReport:
             "mean_agent_overlap_events": self.mean_agent_overlap_events,
             "mean_max_agent_penetration": self.mean_max_agent_penetration,
             "mean_blindspot_time": self.mean_blindspot_time,
+            "mean_seen_time": self.mean_seen_time,
+            "mean_blind_cost": self.mean_blind_cost,
             "mean_blindspot_integral": self.mean_blindspot_integral,
             "n_blindspot_entries": self.total_blindspot_entries,
             "ci": {
                 "J": self.bootstrap_ci("J"),
                 "travel_time": self.bootstrap_ci("travel_time"),
+                "safety_time": self.bootstrap_ci("safety_time"),
                 "intrusion_integral": self.bootstrap_ci("intrusion_integral"),
                 "blindspot_time": self.bootstrap_ci("blindspot_time"),
+                "seen_time": self.bootstrap_ci("seen_time"),
             },
             "trials": [t.__dict__ for t in self.trials],
         }
@@ -249,9 +281,11 @@ def evaluate_planners(
     num_agents: int = C.DEFAULT_AGENTS,
     arena: float = C.ARENA_SIZE,
     max_steps: int = DEFAULT_MAX_STEPS,
-    lambda_intrusion: float = 1.0,
+    lambda_safety: float = 1.0,
     lambda_freeze: float = 0.5,
     lambda_offroad: float | None = None,
+    lambda_blind: float | None = None,
+    beta_seen: float | None = None,
     log=print,
 ) -> dict[str, PlannerReport]:
     """Run every planner on the same randomized sites and aggregate."""
@@ -263,18 +297,21 @@ def evaluate_planners(
             report.add(
                 run_trial(
                     planner, seed, num_agents=num_agents, arena=arena,
-                    max_steps=max_steps, lambda_intrusion=lambda_intrusion,
+                    max_steps=max_steps, lambda_safety=lambda_safety,
                     lambda_freeze=lambda_freeze, lambda_offroad=lambda_offroad,
+                    lambda_blind=lambda_blind, beta_seen=beta_seen,
                 )
             )
         reports[name] = report
         log(
             f"{name:<32} success {report.success_rate:5.1%}  "
             f"J {report.mean_J:7.2f}  T {report.mean_travel_time:5.1f}s  "
-            f"intrusion {report.mean_intrusion:6.2f}  "
+            f"safety {report.mean_safety_time:6.2f}s  "
+            f"offroad {report.mean_offroad_time:5.2f}s  "
             f"contacts {report.n_collisions} ({report.n_collision_steps} steps)  "
             f"agent-overlap {report.mean_agent_overlap_steps:5.1f} steps  "
-            f"blindspot {report.mean_blindspot_time:5.1f}s"
+            f"blind {report.mean_blindspot_time:5.1f}s  "
+            f"seen {report.mean_seen_time:5.1f}s"
         )
     return reports
 
@@ -307,7 +344,7 @@ def collect_failure_cases(
         key=lambda item: (
             item[0].reached,
             item[0].n_collision_events == 0,
-            -item[0].intrusion_integral,
+            -item[0].safety_time,
             -item[0].J,
         )
     )
@@ -316,6 +353,6 @@ def collect_failure_cases(
         log(
             f"case seed={result.seed} reached={result.reached} "
             f"contacts={result.n_collision_events} "
-            f"intrusion={result.intrusion_integral:.2f} t={result.travel_time:.1f}s"
+            f"safety={result.safety_time:.2f}s t={result.travel_time:.1f}s"
         )
     return chosen

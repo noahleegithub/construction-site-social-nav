@@ -43,7 +43,7 @@ def rollout(
     env: ConstructionEnv,
     planner=None,
     steps: int = 900,
-    lambda_intrusion: float = 1.0,
+    lambda_safety: float = 1.0,
     lambda_freeze: float = 0.5,
 ) -> dict:
     """Advance the environment, recording poses/headings/states for animation.
@@ -67,8 +67,10 @@ def rollout(
                 "goals": env.robot.goals_reached,
                 "contacts": env.n_collision_events,
                 "J": env.travel_time
-                + lambda_intrusion * env.intrusion_integral
-                + lambda_freeze * env.freeze_time,
+                + lambda_safety * env.safety_time
+                + lambda_freeze * env.freeze_time
+                + C.LAMBDA_OFFROAD * env.offroad_time
+                + C.LAMBDA_BLIND * (env.blindspot_time - C.BETA_SEEN * env.seen_time),
             }
         )
 
@@ -173,6 +175,19 @@ class _ScenePanel:
                             facecolor=STYLE["robot_color"], edgecolor="black",
                             linewidth=0.8, zorder=9)
         self.ax.add_patch(self.robot)
+        robot_radii = self.layout.robot_radii
+        self.robot_dc = Circle(
+            (0, 0), robot_radii["D_C"], fill=False,
+            edgecolor=STYLE["robot_color"], linestyle="--", linewidth=1.5,
+            alpha=0.95, zorder=8,
+        )
+        self.robot_ds = Circle(
+            (0, 0), robot_radii["D_S"], fill=False,
+            edgecolor=STYLE["robot_color"], linewidth=2.0, alpha=0.95,
+            zorder=8,
+        )
+        self.ax.add_patch(self.robot_dc)
+        self.ax.add_patch(self.robot_ds)
         (self.trail,) = self.ax.plot([], [], color=STYLE["robot_color"],
                                      lw=1.4, alpha=0.7, zorder=8)
 
@@ -228,6 +243,19 @@ class _ScenePanel:
                                edgecolor="black", linewidth=0.6, zorder=3)
                 self.zax.add_patch(poly)
                 self.z_vehicle[i] = poly
+        # Keep-out rings in the magnifier, so the doubled D_S / D_C geometry is
+        # visible exactly where a conflict would be judged.
+        self.z_rings: list[tuple[Circle, Circle]] = []
+        for kind in self.kinds:
+            radii = self.layout.radii[kind]
+            color = STYLE[kind]["color"]
+            dc = Circle((0, 0), radii["D_C"], fill=False, edgecolor=color,
+                        linestyle="--", linewidth=0.7, alpha=0.55, zorder=2)
+            ds = Circle((0, 0), radii["D_S"], fill=False, edgecolor=color,
+                        linewidth=1.0, alpha=0.75, zorder=2)
+            self.zax.add_patch(dc)
+            self.zax.add_patch(ds)
+            self.z_rings.append((ds, dc))
         self.z_robot = Circle((0, 0), STYLE["human"]["size"] * self.scale,
                               facecolor=STYLE["robot_color"], edgecolor="black",
                               linewidth=0.9, zorder=5)
@@ -317,6 +345,8 @@ class _ScenePanel:
 
         rpos = frame["robot_pos"]
         self.robot.set_center((float(rpos[0]), float(rpos[1])))
+        self.robot_dc.set_center((float(rpos[0]), float(rpos[1])))
+        self.robot_ds.set_center((float(rpos[0]), float(rpos[1])))
         self._rx.append(float(rpos[0]))
         self._ry.append(float(rpos[1]))
         self.trail.set_data(self._rx, self._ry)
@@ -336,6 +366,10 @@ class _ScenePanel:
         self.zax.set_ylim(rpos[1] - self.zoom, rpos[1] + self.zoom)
         self.zax.set_aspect("equal")
         self.z_box.set_xy((rpos[0] - self.zoom, rpos[1] - self.zoom))
+        for i, (ds, dc) in enumerate(self.z_rings):
+            pos = frame["agent_pos"][i]
+            ds.set_center((float(pos[0]), float(pos[1])))
+            dc.set_center((float(pos[0]), float(pos[1])))
         for i, circle in self.z_human.items():
             pos = frame["agent_pos"][i]
             circle.set_center((float(pos[0]), float(pos[1])))
@@ -378,14 +412,26 @@ def animate_trial(
     fps: int = 12,
     dpi: int = 120,
     fmt: str = "gif",
+    max_frames: int | None = 600,
 ) -> list[Path]:
-    """Render a rollout to an animation and return the written paths."""
+    """Render a rollout to an animation and return the written paths.
+
+    ``steps`` bounds the rollout in simulation steps; the rollout itself stops
+    early when the robot finishes its itinerary. ``max_frames`` only decimates
+    the rendered frames, so a long trial is shown end-to-end rather than cut off
+    at a fixed time.
+    """
     # Copy the scene: the rollout advances agent poses in place, so reusing the
     # caller's scene would leave it at the final state.
     scene = copy.deepcopy(scene)
     env = ConstructionEnv(scene)
     record = rollout(env, planner=planner, steps=steps)
     frames = record["frames"]
+    if max_frames is not None and len(frames) > max_frames:
+        keep = np.unique(
+            np.linspace(0, len(frames) - 1, max_frames).round().astype(int)
+        )
+        frames = [frames[int(i)] for i in keep]
 
     fig, ax = plt.subplots(figsize=(8, 7.5))
     # A single panel is large enough to read; the magnifier would only hide

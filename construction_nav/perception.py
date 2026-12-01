@@ -198,7 +198,7 @@ def sample_profile(
 
     r_open = float(r_open * k * rng.uniform(0.85, 1.15))
     r_occ = float(r_occ * k * angle_scale * rng.uniform(0.9, 1.1))
-    body = float(layout.radii[kind]["D_S"])
+    body = float(C.BODY_RADIUS_REF[kind] * k)
     (fov_lo, fov_hi), (half_lo, half_hi) = _FOV[key]
     fov_range = float(k * rng.uniform(fov_lo, fov_hi))
     fov_half = float(np.deg2rad(rng.uniform(half_lo, half_hi)))
@@ -209,7 +209,9 @@ def sample_profile(
                 center_angle=0.0,
                 half_angle=float(np.deg2rad(rng.uniform(25.0, 35.0))),
                 r_min=body,
-                r_max=float(k * rng.uniform(2.6, 3.2)),
+                # Physical blind zone: fixed extent *beyond the body surface*,
+                # so doubling the keep-out radius does not stretch the bonnet.
+                r_max=body + float(k * rng.uniform(1.1, 1.7)),
                 depth=0.9,
                 angular_taper=float(np.deg2rad(5.0)),
                 radial_taper=max(0.3 * k, 1e-6),
@@ -221,7 +223,7 @@ def sample_profile(
                 center_angle=float(np.deg2rad(rng.uniform(-25.0, 25.0))),
                 half_angle=float(np.deg2rad(rng.uniform(20.0, 40.0))),
                 r_min=body,
-                r_max=float(k * rng.uniform(2.2, 3.0)),
+                r_max=body + float(k * rng.uniform(1.8, 2.6)),
                 depth=float(rng.uniform(0.80, 0.95)),
                 angular_taper=float(np.deg2rad(5.0)),
                 radial_taper=max(0.25 * k, 1e-6),
@@ -252,7 +254,7 @@ def default_profile(kind: str, layout: C.Layout, carrying: bool = False) -> Perc
     key = (kind, bool(carrying) and kind == "human")
     r_open, r_occ, blind_deg, a_range, trough_r, trough_depth = _BASE[key]
     k = float(layout.k)
-    body = float(layout.radii[kind]["D_S"])
+    body = float(C.BODY_RADIUS_REF[kind] * k)
     (fov_lo, fov_hi), (half_lo, half_hi) = _FOV[key]
     fov_range = float(k * 0.5 * (fov_lo + fov_hi))
     fov_half = float(np.deg2rad(0.5 * (half_lo + half_hi)))
@@ -261,7 +263,7 @@ def default_profile(kind: str, layout: C.Layout, carrying: bool = False) -> Perc
         occluders = (
             BlindSector(
                 center_angle=0.0, half_angle=float(np.deg2rad(30.0)),
-                r_min=body, r_max=2.9 * k, depth=0.9,
+                r_min=body, r_max=body + 1.4 * k, depth=0.9,
                 angular_taper=float(np.deg2rad(5.0)),
                 radial_taper=max(0.3 * k, 1e-6),
             ),
@@ -270,7 +272,7 @@ def default_profile(kind: str, layout: C.Layout, carrying: bool = False) -> Perc
         occluders = (
             BlindSector(
                 center_angle=0.0, half_angle=float(np.deg2rad(30.0)),
-                r_min=body, r_max=2.6 * k, depth=0.88,
+                r_min=body, r_max=body + 2.2 * k, depth=0.88,
                 angular_taper=float(np.deg2rad(5.0)),
                 radial_taper=max(0.25 * k, 1e-6),
             ),
@@ -290,7 +292,7 @@ def default_profile(kind: str, layout: C.Layout, carrying: bool = False) -> Perc
         trough_depth=float(trough_depth),
         trough_width=max(0.4 * k, 1e-6),
         fade=max(0.2 * k, 1e-6),
-        body_radius=float(layout.radii[kind]["D_S"]),
+        body_radius=body,
         occluders=occluders,
     )
 
@@ -309,6 +311,48 @@ def in_blindspot(profile: PerceptionProfile, r: float, theta_rel: float) -> bool
 def in_occluder(profile: PerceptionProfile, r: float, theta_rel: float) -> bool:
     """True inside any range-limited front occluder (bonnet/load)."""
     return any(sector.mask(r, theta_rel) > 0.5 for sector in profile.occluders)
+
+
+#: Discrete awareness states shared by the metric and the planner.
+#: ``BLIND``  -- the robot is in the agent's rear blind sector or behind an
+#:               occluder (bonnet / carried load);
+#: ``SEEN``   -- the robot is inside the agent's forward field of view;
+#: ``NEUTRAL`` -- neither (side-on, or beyond both ranges).
+BLIND = -1
+NEUTRAL = 0
+SEEN = 1
+
+
+def visibility_state(profile: PerceptionProfile, r: float, theta_rel: float) -> int:
+    """Discrete awareness state of the robot in one agent's frame.
+
+    This is the single predicate used both for the closed-loop blindspot metric
+    and for the planner's predicted cost, so the two can never drift apart.
+    Occupancy is geometric: it does not depend on ``attentiveness`` (that only
+    modulates yielding). An occluder inside the forward cone counts as blind,
+    which is the bonnet/load dead zone a machine must clear before moving.
+    """
+    if in_blindspot(profile, r, theta_rel) or in_occluder(profile, r, theta_rel):
+        return BLIND
+    if in_fov(profile, r, theta_rel):
+        return SEEN
+    return NEUTRAL
+
+
+def visibility_state_array(profile: PerceptionProfile, r, theta_rel) -> np.ndarray:
+    """Vectorised :func:`visibility_state`; returns int8 ``(-1, 0, 1)``."""
+    r_arr = np.asarray(r, dtype=float)
+    th = np.asarray(theta_rel, dtype=float)
+    angle = np.abs(_wrap_arr(th))
+    rear = (angle >= math.pi - profile.blind_half_angle) & (r_arr <= profile.blind_range)
+    cone = (angle <= profile.fov_half_angle) & (r_arr <= profile.fov_range)
+    occluded = np.zeros(r_arr.shape, dtype=bool)
+    for sector in profile.occluders:
+        occluded |= sector.mask(r_arr, th) > 0.5
+    state = np.full(r_arr.shape, NEUTRAL, dtype=np.int8)
+    state[cone] = SEEN
+    state[rear | occluded] = BLIND
+    return state
 
 
 def visibility_features(

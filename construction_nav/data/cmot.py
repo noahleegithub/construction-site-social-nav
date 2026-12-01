@@ -25,6 +25,13 @@ from construction_nav.dynamics import unicycle_step
 from construction_nav.entities import Agent, Highway, Node, RoadArea, Robot, Scene
 from construction_nav.env import Observation, StepInfo
 from construction_nav.map import RoadMap
+from construction_nav.metrics import safety_deficit
+from construction_nav.perception import (
+    BLIND,
+    SEEN,
+    default_profile,
+    visibility_state,
+)
 
 # ---------------------------------------------------------------------------
 # CMOT taxonomy and size priors (metres)
@@ -969,6 +976,9 @@ class ReplayEnv:
     intrusion_integral: float = 0.0
     offroad_integral: float = 0.0
     offroad_time: float = 0.0
+    safety_time: float = 0.0
+    blindspot_time: float = 0.0
+    seen_time: float = 0.0
     n_collision_steps: int = 0
     n_collision_events: int = 0
     min_h_S_run: float = math.inf
@@ -1000,6 +1010,9 @@ class ReplayEnv:
         self.intrusion_integral = 0.0
         self.offroad_integral = 0.0
         self.offroad_time = 0.0
+        self.safety_time = 0.0
+        self.blindspot_time = 0.0
+        self.seen_time = 0.0
         self.n_collision_steps = 0
         self.n_collision_events = 0
         self.min_h_S_run = math.inf
@@ -1110,6 +1123,28 @@ class ReplayEnv:
             self._contact[agent.source_id] = bool(is_violating)
         self.n_collision_steps += int(bool(violating.any()))
         self.intrusion_integral += float(np.sum(np.maximum(0.0, -h_c)) * self.dt)
+
+        moving = robot_speed > C.ROBOT_MOVE_EPS
+        blind_agents = 0
+        seen_agents = 0
+        safety = 0.0
+        for a in agents:
+            delta = self.robot.pos - a.pos
+            r = float(np.linalg.norm(delta))
+            theta = float(np.arctan2(delta[1], delta[0])) - a.theta
+            safety += float(safety_deficit(r, a.D_C))
+            if moving and r < C.BLIND_INTERACT_FRAC * a.D_C:
+                profile = a.profile or default_profile(
+                    a.kind, self.layout, a.carrying
+                )
+                state = visibility_state(profile, r, theta)
+                if state == BLIND:
+                    blind_agents += 1
+                elif state == SEEN:
+                    seen_agents += 1
+        self.safety_time += self.dt * safety
+        self.blindspot_time += self.dt * blind_agents
+        self.seen_time += self.dt * seen_agents
         step_min_s = float(h_s.min()) if h_s.size else math.inf
         step_min_c = float(h_c.min()) if h_c.size else math.inf
         self.min_h_S_run = min(self.min_h_S_run, step_min_s)
@@ -1123,7 +1158,7 @@ class ReplayEnv:
             on_road = math.inf
         excess = max(0.0, margin - on_road)
         self.offroad_integral += excess * self.dt
-        self.offroad_time += self.dt * float(excess > 0.0)
+        self.offroad_time += self.dt * float(on_road < 0.0)
 
         reached = self._robot_reached_goal()
         froze = (not reached) and robot_speed < 1e-3
@@ -1139,13 +1174,18 @@ class ReplayEnv:
             froze=froze,
             offroad_integral=self.offroad_integral,
             offroad_time=self.offroad_time,
+            safety_time=self.safety_time,
+            blindspot_time=self.blindspot_time,
+            seen_time=self.seen_time,
         )
 
     @property
     def J(self) -> float:
         return (
             self.travel_time
-            + self.intrusion_integral
+            + C.LAMBDA_SAFETY * self.safety_time
             + C.LAMBDA_FREEZE * self.freeze_time
-            + C.LAMBDA_OFFROAD * self.offroad_integral
+            + C.LAMBDA_OFFROAD * self.offroad_time
+            + C.LAMBDA_BLIND
+            * (self.blindspot_time - C.BETA_SEEN * self.seen_time)
         )

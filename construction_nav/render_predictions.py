@@ -6,9 +6,11 @@ checkpoint, dataset, or GPU. Two static figures are written:
 
     diffusion_sequence  - reverse diffusion where sampled forward-reachable
                           endpoints converge onto a few final paths for one
-                          focus agent.
-    pipeline            - horizontal schematic of MotionDiffuser's five
-                          pipeline steps, framed for the construction site.
+                          focus agent, conditioned on the local map patch and
+                          the agents' fields of view / blind sectors.
+    pipeline            - the diffusion and Trajectron++ heads over one shared
+                          encoder of histories, map patches and visibility
+                          features, framed for the construction site.
 
 Ported from ``visualize_predictions.py``.
 """
@@ -28,6 +30,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
+from construction_nav import config as C
 from construction_nav.entities import Agent, Scene
 from construction_nav.graph import (
     arc_lengths,
@@ -35,7 +38,18 @@ from construction_nav.graph import (
     project_arc_length,
     route_points,
 )
-from construction_nav.render import render_arena_backdrop
+from construction_nav.perception import (
+    BLIND,
+    default_profile,
+    visibility_state,
+)
+from construction_nav.render import (
+    STYLE,
+    draw_blindspot,
+    draw_fov_cone,
+    draw_occluders,
+    render_arena_backdrop,
+)
 
 HORIZON_STEPS = 16                 # forecast horizon H
 DT = 0.5                           # seconds per step
@@ -227,27 +241,70 @@ def render_diffusion_sequence(
     lo = center - half
     hi = center + half
 
-    fig, axes = plt.subplots(1, n_steps, figsize=(3.1 * n_steps, 3.6))
+    # The visibility branch is conditioned on each agent's own profile, so show
+    # the per-agent FOV / blind sectors the encoder actually sees, and flag the
+    # neighbour whose blind sector contains the focus agent.
+    def _focus_is_blind(other) -> bool:
+        profile = getattr(other, "profile", None) or default_profile(
+            other.kind, scene.resolved_layout, getattr(other, "carrying", False)
+        )
+        delta = agent.pos - other.pos
+        r = float(np.linalg.norm(delta))
+        theta = float(np.arctan2(delta[1], delta[0])) - other.theta
+        return visibility_state(profile, r, theta) == BLIND
+
+    road_map = getattr(scene, "road_map", None)
+    patch = None
+    if road_map is not None and road_map.has_geometry:
+        patch = road_map.patch(
+            agent.pos, agent.heading,
+            C.MAP_CONTEXT_FRAC * arena, C.MAP_PATCH,
+        )
+
+    fig, axes = plt.subplots(1, n_steps, figsize=(3.1 * n_steps, 3.9))
     if n_steps == 1:
         axes = [axes]
 
     for i, ax in enumerate(axes):
         ax.imshow(backdrop, extent=[0, arena, 0, arena], origin="upper",
                   interpolation="bilinear", zorder=0)
+        for other in scene.agents:
+            draw_fov_cone(ax, other)
+            draw_blindspot(ax, other)
+            draw_occluders(ax, other)
         trajectory = steps[i]
         for s in range(n_samples):
             ax.plot(trajectory[s, :, 0], trajectory[s, :, 1],
                     color=colors[assign[s]], linewidth=1.3, alpha=0.6, zorder=5)
+        for other in scene.agents:
+            if other is agent:
+                continue
+            edge = "#d32f2f" if _focus_is_blind(other) else "white"
+            ax.plot(other.pos[0], other.pos[1],
+                    marker="o" if other.kind == "human" else "s",
+                    markersize=5.5, markerfacecolor=STYLE[other.kind]["color"],
+                    markeredgecolor=edge, markeredgewidth=1.6, zorder=8)
         ax.plot(agent.pos[0], agent.pos[1], marker="o", markersize=6,
-                markerfacecolor="black", markeredgecolor="white", zorder=7)
+                markerfacecolor="black", markeredgecolor="white", zorder=9)
         ax.annotate("", xy=agent.pos + agent.heading * 2.5 * (arena / 60.0),
                     xytext=agent.pos,
-                    arrowprops=dict(arrowstyle="-|>", color="black", lw=1.4), zorder=7)
+                    arrowprops=dict(arrowstyle="-|>", color="black", lw=1.4), zorder=9)
         ax.set_xlim(float(lo[0]), float(hi[0]))
         ax.set_ylim(float(lo[1]), float(hi[1]))
         ax.set_aspect("equal")
         ax.set_xticks([])
         ax.set_yticks([])
+        if patch is not None and i == 0:
+            inset = ax.inset_axes([0.68, 0.04, 0.30, 0.30])
+            inset.imshow(patch, origin="lower", cmap="RdYlGn", vmin=-1.0, vmax=1.0)
+            inset.set_xticks([])
+            inset.set_yticks([])
+            inset.set_title("map patch", fontsize=6, pad=2)
+            inset.patch.set_alpha(0.92)
+        if i == 0:
+            ax.text(0.02, 0.98, "red edge: focus in blind sector",
+                    transform=ax.transAxes, ha="left", va="top", fontsize=6.5,
+                    color="#b71c1c")
 
         fraction = 1.0 - i / (n_steps - 1) if n_steps > 1 else 0.0
         if i == 0:
@@ -260,54 +317,100 @@ def render_diffusion_sequence(
     handles = [plt.Line2D([], [], color=colors[k], lw=2, label="") for k in range(n_final)]
     fig.legend(handles=handles, loc="lower center", ncol=n_final, frameon=False, fontsize=8)
     fig.suptitle("MotionDiffuser - Reverse Diffusion Process\n"
-                 f"focus agent: {agent.kind}, seed={scene.seed}", fontsize=12)
-    fig.tight_layout(rect=(0, 0.05, 1, 0.92))
+                 "conditioned on the ego-centric map patch and per-agent "
+                 f"visibility / blind sectors\n"
+                 f"focus agent: {agent.kind}, seed={scene.seed}", fontsize=11)
+    fig.tight_layout(rect=(0, 0.05, 1, 0.9))
     return _save(fig, out_dir, "diffusion_sequence", dpi)
 
 
 def render_pipeline(out_dir: str | os.PathLike, dpi: int = 300) -> list[Path]:
-    """Schematic of MotionDiffuser's five pipeline steps."""
-    fig, ax = plt.subplots(figsize=(14, 6.5))
-    ax.set_xlim(0, 14)
-    ax.set_ylim(0, 6.5)
+    """Both learned pipelines over one shared map / visibility encoder.
+
+    The two heads differ in how they produce futures (DDIM denoising vs a
+    K-anchor decoder), but both are conditioned on the same three inputs: agent
+    histories, the ego-centric road/off-road patch, and per-agent visibility /
+    blindspot features.
+    """
+    fig, ax = plt.subplots(figsize=(15, 7.4))
+    ax.set_xlim(0, 15)
+    ax.set_ylim(0.4, 7.6)
     ax.axis("off")
 
-    steps = [
-        ("1. Scene context\nencoding",
-         "worksite map + agent\nhistories \u2192 context\nvector (Transformer encoder)"),
-        ("2. PCA trajectory\ncompression",
-         "multi-agent futures \u2192\nlow-dim latent space\n(smoothness & faster denoising)"),
-        ("3. Diffusion process\n(DDPM)",
-         "train: forward noising\n+ L2 denoising loss\ninference: reverse denoising\nfrom Gaussian noise"),
-        ("4. Constrained &\nguided sampling",
-         "differentiable costs\ninjected to encourage safe paths"),
-        ("5. Permutation-invariant\njoint decoding",
-         "outputs trajectories for all\nagents + robot"),
+    def box(x, y, w, h, title, detail, face, title_size=9.0, detail_size=6.9):
+        ax.add_patch(
+            FancyBboxPatch((x, y), w, h,
+                           boxstyle="round,pad=0.06,rounding_size=0.10",
+                           linewidth=1.3, edgecolor="#37474f",
+                           facecolor=face, zorder=2)
+        )
+        ax.text(x + w / 2.0, y + h - 0.30, title, ha="center", va="center",
+                fontsize=title_size, fontweight="bold", zorder=3)
+        ax.text(x + w / 2.0, y + (h - 0.55) / 2.0, detail, ha="center",
+                va="center", fontsize=detail_size, color="#455a64", zorder=3)
+
+    def arrow(xy0, xy1, rad=0.0):
+        ax.add_patch(
+            FancyArrowPatch(xy0, xy1, arrowstyle="-|>", mutation_scale=14,
+                            linewidth=1.3, color="#37474f", zorder=1,
+                            connectionstyle=f"arc3,rad={rad}")
+        )
+
+    inputs = [
+        (5.55, "Agent histories",
+         "(T x 2) positions + velocity\n+ kind / state embeddings\n\u2192 GRU"),
+        (3.65, "Ego-centric map patch",
+         "32 x 32 road / off-road,\nheading-aligned per entity\n\u2192 CNN"),
+        (1.75, "Visibility / blindspots",
+         "10-D: range, bearing, V,\nr_blind, blind flag, carrying\n\u2192 MLP"),
     ]
-    n = len(steps)
-    width, height = 2.0, 1.9
-    gap = (14.0 - n * width) / (n + 1)
-    y = 2.9
-    xs: list[float] = []
-    for i, (title, detail) in enumerate(steps):
-        x = gap + i * (width + gap)
-        xs.append(x)
-        ax.add_patch(FancyBboxPatch((x, y), width, height,
-                                    boxstyle="round,pad=0.08,rounding_size=0.12",
-                                    linewidth=1.5, edgecolor="#37474f",
-                                    facecolor="#dfe6ea", zorder=2))
-        ax.text(x + width / 2.0, y + height - 0.42, title, ha="center", va="center",
-                fontsize=9.5, fontweight="bold", zorder=3)
-        ax.text(x + width / 2.0, y + (height - 0.7) / 2.0, detail, ha="center",
-                va="center", fontsize=7.3, color="#455a64", zorder=3)
+    for y, title, detail in inputs:
+        box(0.25, y, 3.0, 1.35, title, detail, "#e3f2fd")
+        arrow((3.25, y + 0.675), (3.55, 4.1), rad=0.06 if y > 4.0 else -0.06)
 
-    for i in range(n - 1):
-        start = (xs[i] + width, y + height / 2.0)
-        end = (xs[i + 1], y + height / 2.0)
-        ax.add_patch(FancyArrowPatch(start, end, arrowstyle="-|>", mutation_scale=16,
-                                     linewidth=1.5, color="#37474f", zorder=1))
+    box(3.55, 3.35, 2.35, 1.5, "Shared encoder",
+        "permutation-invariant\nTransformer over all entities\n"
+        "(map + visibility branches shared)",
+        "#eceff1", title_size=9.0, detail_size=6.8)
 
-    fig.tight_layout()
+    x0, width, gap = 6.35, 2.55, 0.25
+    xs = [x0 + i * (width + gap) for i in range(3)]
+
+    diff = [
+        ("CV-residual target",
+         "future \u2212 constant-velocity\nprior, standardised\nto unit variance"),
+        ("DDIM denoising",
+         "x0-prediction, cosine\nschedule, reverse steps\nfrom Gaussian noise"),
+        ("Guided joint sampling",
+         "robot-plan inpainting,\n$D_S$ safe-set projection,\njoint decode for all agents"),
+    ]
+    traj = [
+        ("Mode / anchor decoder",
+         "K = 20 anchor futures\nper entity"),
+        ("Mode probabilities",
+         "softmax over anchors\n(multimodal weights)"),
+        ("Planner interface",
+         "best-of-K / weighted modes\nscored with the time-budget $J$"),
+    ]
+    rows = [
+        (5.40, "Diffusion predictor (K = 6)", diff, "#e8f5e9", -0.16),
+        (1.10, "Trajectron++ predictor (K = 20)", traj, "#fff3e0", 0.16),
+    ]
+    for y, label, steps, face, rad in rows:
+        ax.text(x0, y + 1.92, label, ha="left", va="bottom",
+                fontsize=9.5, fontweight="bold", color="#263238")
+        for x, (title, detail) in zip(xs, steps):
+            box(x, y, width, 1.75, title, detail, face, detail_size=6.8)
+        arrow((5.9, 4.55 if y > 4 else 3.65),
+              (x0, y + 1.75 / 2.0), rad=rad)
+        for i in range(2):
+            arrow((xs[i] + width, y + 0.875), (xs[i + 1], y + 0.875))
+
+    fig.suptitle(
+        "Conditioned joint forecasting: one shared map / visibility encoder, "
+        "two predictor heads", fontsize=12, y=0.98,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
     return _save(fig, out_dir, "pipeline", dpi)
 
 

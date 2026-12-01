@@ -70,15 +70,19 @@ def main() -> None:
     parser.add_argument("--trials", type=int, default=32)
     parser.add_argument("--seed-start", type=int, default=100)
     parser.add_argument("--max-steps", type=int, default=4000)
-    parser.add_argument("--lambda-intrusion", type=float, default=1.0)
+    parser.add_argument(
+        "--lambda-safety", "--lambda-intrusion", dest="lambda_safety",
+        type=float, default=C.LAMBDA_SAFETY,
+        help="weight on the safety-time term in J",
+    )
     parser.add_argument("--lambda-freeze", type=float, default=0.5)
     parser.add_argument(
         "--lambda-offroad", type=float, default=C.LAMBDA_OFFROAD,
-        help="weight on the road-margin deficit in J",
+        help="weight on the off-road time in J",
     )
     parser.add_argument(
         "--lambda-blind", type=float, default=C.LAMBDA_BLIND,
-        help="weight on predicted blindspot exposure",
+        help="weight on the signed blind/seen time in J",
     )
     parser.add_argument("--lambda-sweep", type=float, nargs="+",
                         default=[0.0, 0.5, 1.0, 2.0, 5.0])
@@ -111,6 +115,7 @@ def main() -> None:
         "MPC + perfect trajectory forecasting": JointPlanner(
             oracle=True, lambda_offroad=args.lambda_offroad,
             lambda_blind=args.lambda_blind,
+            lambda_safety=args.lambda_safety,
         ),
     }
     if args.baselines_only:
@@ -119,6 +124,7 @@ def main() -> None:
         planners[f"joint planner ({name})"] = JointPlanner(
             predictor=predictor, lambda_offroad=args.lambda_offroad,
             lambda_blind=args.lambda_blind,
+            lambda_safety=args.lambda_safety,
         )
     if "diffusion" in predictors:
         planners["joint planner (diffusion + safety diffusion)"] = JointPlanner(
@@ -126,13 +132,15 @@ def main() -> None:
             safety_diffusion=True,
             lambda_offroad=args.lambda_offroad,
             lambda_blind=args.lambda_blind,
+            lambda_safety=args.lambda_safety,
         )
 
     print(f"\n=== planner comparison (M={args.agents}, {len(seeds)} trials) ===")
     reports = evaluate_planners(
         planners, seeds, num_agents=args.agents, arena=args.arena,
-        max_steps=args.max_steps, lambda_intrusion=args.lambda_intrusion,
+        max_steps=args.max_steps, lambda_safety=args.lambda_safety,
         lambda_freeze=args.lambda_freeze, lambda_offroad=args.lambda_offroad,
+        lambda_blind=args.lambda_blind,
     )
     written = plot_planner_comparison(reports, args.out_dir)
 
@@ -145,7 +153,7 @@ def main() -> None:
             for lam in args.lambda_sweep:
                 planner = JointPlanner(
                     predictor=predictors["diffusion"],
-                    lambda_intrusion=lam,
+                    lambda_safety=lam,
                     lambda_freeze=args.lambda_freeze,
                     lambda_offroad=args.lambda_offroad,
                     lambda_blind=args.lambda_blind,
@@ -155,9 +163,10 @@ def main() -> None:
                     evaluate_planners(
                         {f"lambda={lam}": planner}, seeds, num_agents=args.agents,
                         arena=args.arena, max_steps=args.max_steps,
-                        lambda_intrusion=args.lambda_intrusion,
+                        lambda_safety=args.lambda_safety,
                         lambda_freeze=args.lambda_freeze,
                         lambda_offroad=args.lambda_offroad,
+                        lambda_blind=args.lambda_blind,
                     ).values()
                 )[0]
                 sweep[float(lam)] = report
@@ -170,7 +179,7 @@ def main() -> None:
         print("\n=== failure / hard cases (joint diffusion planner) ===")
         planner = JointPlanner(
             predictor=predictors["diffusion"],
-            lambda_intrusion=args.lambda_intrusion,
+            lambda_safety=args.lambda_safety,
             lambda_freeze=args.lambda_freeze,
             lambda_offroad=args.lambda_offroad,
             lambda_blind=args.lambda_blind,
@@ -190,7 +199,7 @@ def main() -> None:
         "arena": args.arena,
         "trials": args.trials,
         "seed_start": args.seed_start,
-        "lambda_intrusion": args.lambda_intrusion,
+        "lambda_safety": args.lambda_safety,
         "lambda_freeze": args.lambda_freeze,
         "lambda_offroad": args.lambda_offroad,
         "lambda_blind": args.lambda_blind,
@@ -199,6 +208,7 @@ def main() -> None:
             series: {
                 str(lam): {
                     "mean_J": r.mean_J,
+                    "mean_safety_time": r.mean_safety_time,
                     "mean_intrusion": r.mean_intrusion,
                     "mean_travel_time": r.mean_travel_time,
                     "success_rate": r.success_rate,
@@ -214,6 +224,9 @@ def main() -> None:
                 "n_collision_steps": r.n_collision_steps,
                 "n_collision_events": r.n_collision_events,
                 "travel_time": r.travel_time,
+                "safety_time": r.safety_time,
+                "blindspot_time": r.blindspot_time,
+                "seen_time": r.seen_time,
                 "offroad_integral": r.offroad_integral,
                 "offroad_time": r.offroad_time,
             }

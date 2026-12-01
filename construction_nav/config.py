@@ -54,9 +54,14 @@ HUMAN_HIGHWAY_WIDTH_REF = 3.0
 VEHICLE_HIGHWAY_WIDTH_REF = 9.0
 SHARED_HIGHWAY_WIDTH_REF = 9.0
 
+# Keep-out geometry at the 60 m reference site. These are the *doubled* values:
+# the collision radius D_S and the safety radius D_C are each twice the original
+# body-scale numbers, so the robot is measured (and measures itself) against a
+# wider exclusion bubble. ``env._h_S`` / ``env._h_C`` read the agent radius, so
+# these are the numbers that actually drive the safety metric.
 RADII_REF = {
-    "human": {"D_S": 0.4, "D_C": 1.2},
-    "vehicle": {"D_S": 1.5, "D_C": 3.0},
+    "human": {"D_S": 0.8, "D_C": 2.4},
+    "vehicle": {"D_S": 3.0, "D_C": 6.0},
 }
 
 FOV_RANGE_REF = 4.5
@@ -86,7 +91,10 @@ ARRIVAL_RADIUS_REF = 1.5          # m within which a station counts as reached
 # ---------------------------------------------------------------------------
 
 ORCA_TIME_HORIZON = 4.0           # s: look-ahead over which conflicts are avoided
-ORCA_NEIGHBOR_DIST_REF = 6.0      # m: neighbour interaction radius
+# Must stay above ``D_S_i + D_S_j + ORCA_SAFETY_MARGIN`` or ORCA silently drops
+# real conflicts. Vehicles now have D_S = 3.0 m, so the old 6.0 m filter would
+# have excluded vehicle-vehicle pairs.
+ORCA_NEIGHBOR_DIST_REF = 12.0     # m: neighbour interaction radius
 # Recovery-weight per kind: the pair splits the recovery vector in proportion
 # ``w_i / (w_i + w_j)``. A vehicle paired with a human therefore takes
 # 1/4 / (1/4 + 1) = 20 %, and the human does the other 80 % -- everyone still
@@ -104,8 +112,15 @@ ORCA_SAFETY_MARGIN_REF = 0.35     # m
 # measured and reported (``ConstructionEnv.n_agent_overlap_steps`` and
 # ``max_agent_penetration``) rather than silently corrected.
 
-ROBOT_RADII_REF = {"D_S": 0.4, "D_C": 1.2}
+ROBOT_RADII_REF = {"D_S": 0.8, "D_C": 2.4}
 ROBOT_SPEED_REF = 1.4             # m/s nominal
+
+# Physical body radius at the 60 m reference site (human shoulders, vehicle
+# chassis). This is *not* the keep-out radius: perception geometry -- the region
+# where visibility is zero and where bonnet/load occluders start -- uses it, so
+# doubling ``D_S`` widens the safety bubble without turning a vehicle into a 3 m
+# blind disk.
+BODY_RADIUS_REF = {"human": 0.25, "vehicle": 1.0}
 
 # ---------------------------------------------------------------------------
 # Access sets: which traffic may use an edge.
@@ -146,10 +161,17 @@ WORKING_PROBABILITY = 0.45        # fraction of agents that start stationary
 
 HORIZON_STEPS = 16                # forecast horizon H
 HISTORY_STEPS = 8                 # observation window length
-LAMBDA_INTRUSION = 1.0            # lambda_1: safety-radius intrusion weight
-LAMBDA_FREEZE = 0.5               # lambda_2: freezing-time weight
-LAMBDA_OFFROAD = 2.0              # lambda_3: off-road distance-time weight
-LAMBDA_BLIND = 0.5                # predicted-blindspot exposure weight
+
+# Every penalty in J is now a *time* in seconds, so every lambda is a price:
+# "one second of this costs lambda seconds of delay". A lambda of 1.0 means the
+# bad second is exactly as expensive as a second of travel.
+LAMBDA_SAFETY = 1.0               # lambda_s: time inside the D_C bubble
+LAMBDA_FREEZE = 0.5               # lambda_f: freezing time
+LAMBDA_OFFROAD = 1.0              # lambda_r: time truly off the road
+LAMBDA_BLIND = 1.0                # lambda_b: time passing through a blind sector
+BETA_SEEN = 0.25                  # credit for passing inside the agent's view
+BLIND_INTERACT_FRAC = 2.0         # interaction radius is 2 * D_C per agent
+ROBOT_MOVE_EPS = 1e-3             # m/s: below this the robot counts as stopped
 ROAD_MARGIN_FRAC = 0.02           # road buffer as a fraction of the arena
 
 # Local road/off-road patch fed to the learned predictors. The context is a

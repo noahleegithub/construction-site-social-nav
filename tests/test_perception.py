@@ -106,8 +106,12 @@ def test_vehicle_hood_is_a_front_occluder():
     sector = profile.occluders[0]
     r = 0.5 * (sector.r_min + sector.r_max)
     assert profile.visibility(r, sector.center_angle) < 0.25
-    # Off to the side of the bonnet and beyond its range, visibility recovers.
-    assert profile.visibility(r, 1.2) > profile.visibility(r, sector.center_angle)
+    # The occluder is angularly bounded: just outside its half-width the mask
+    # drops, so the forward cone is not globally blinded.
+    side = sector.half_angle + 0.25
+    assert side < profile.fov_half_angle
+    assert sector.mask(r, sector.center_angle) > 0.5
+    assert sector.mask(r, side) < 0.1
     assert profile.visibility(sector.r_max + 1.0, sector.center_angle) > 0.5
 
 
@@ -115,11 +119,16 @@ def test_carried_load_blocks_inside_the_forward_fov():
     layout = _layout(60.0)
     profile = sample_profile(np.random.default_rng(13), "human", True, layout)
     sector = profile.occluders[0]
-    r = max(0.8 * sector.r_max, profile.r_blind_open + 0.4)
-    # The load sector is inside the nominal forward FOV but still occludes.
+    # The load sector sits inside the nominal forward FOV ...
     assert abs(sector.center_angle) < profile.fov_half_angle
-    assert profile.visibility(r, sector.center_angle) < profile.visibility(r, -1.0)
+    # ... and reaches past the near-field handoff, into otherwise visible space.
+    assert sector.r_max > profile.r_blind_open
     from construction_nav.perception import in_occluder
+    r = 0.5 * (
+        (sector.r_min + sector.radial_taper) + (sector.r_max - sector.radial_taper)
+    )
+    assert sector.mask(r, sector.center_angle) > 0.5
+    assert sector.mask(r, sector.half_angle + 0.3) < 0.1
     assert in_occluder(profile, r, sector.center_angle)
     assert not in_occluder(profile, sector.r_max + 1.0, sector.center_angle)
 
@@ -145,3 +154,33 @@ def test_visibility_uses_the_sampled_fov_range():
     # far outside the human's range.
     assert vehicle.visibility(8.0, 0.0) > 0.0
     assert human.visibility(8.0, 0.0) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_visibility_state_matches_sector_geometry():
+    """The shared metric/planner predicate: rear = blind, forward = seen."""
+    from construction_nav.perception import BLIND, NEUTRAL, SEEN, visibility_state
+
+    layout = _layout(60.0)
+    human = default_profile("human", layout)
+    # Directly behind at 2 m: inside the rear blind sector.
+    assert visibility_state(human, 2.0, np.pi) == BLIND
+    # Directly ahead at 2 m: inside the forward FOV.
+    assert visibility_state(human, 2.0, 0.0) == SEEN
+    # Side-on, outside both sectors.
+    assert visibility_state(human, 2.0, np.pi / 2) == NEUTRAL
+    # Beyond both ranges.
+    beyond = max(human.fov_range, human.blind_range) + 5.0
+    assert visibility_state(human, beyond, 0.0) == NEUTRAL
+    assert visibility_state(human, beyond, np.pi) == NEUTRAL
+
+
+def test_visibility_state_marks_the_vehicle_bonnet_blind():
+    from construction_nav.perception import BLIND, SEEN, visibility_state
+
+    vehicle = default_profile("vehicle", _layout(60.0))
+    sector = vehicle.occluders[0]
+    mid = 0.5 * (sector.r_min + sector.r_max)
+    # Inside the bonnet occluder, ahead of the vehicle: blind, not seen.
+    assert visibility_state(vehicle, mid, sector.center_angle) == BLIND
+    # Beyond the bonnet, in the forward cone: seen.
+    assert visibility_state(vehicle, sector.r_max + 1.0, 0.0) == SEEN

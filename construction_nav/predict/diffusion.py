@@ -259,8 +259,13 @@ def ddim_sample(
     map_patch: torch.Tensor | None = None,
     vis: torch.Tensor | None = None,
     target_scale: float = 1.0,
+    noise: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Deterministic DDIM sampling; returns absolute ``(B, K, N, H, 2)``."""
+    """Deterministic DDIM sampling; returns absolute ``(B, K, N, H, 2)``.
+
+    ``noise`` overrides the initial standard-normal draw, which makes the sampler
+    reproducible and lets the NumPy port be checked against it exactly.
+    """
     b, n = hist.shape[:2]
     horizon = model.horizon
     hist = hist.repeat_interleave(n_samples, dim=0)
@@ -270,7 +275,10 @@ def ddim_sample(
         map_patch = map_patch.repeat_interleave(n_samples, dim=0)
     if vis is not None:
         vis = vis.repeat_interleave(n_samples, dim=0)
-    x = torch.randn(b * n_samples, n, horizon * 2, device=hist.device)
+    if noise is None:
+        x = torch.randn(b * n_samples, n, horizon * 2, device=hist.device)
+    else:
+        x = noise.to(device=hist.device, dtype=hist.dtype)
 
     steps = torch.linspace(schedule.n_steps - 1, 0, n_steps).long()
     for i, t in enumerate(steps):
@@ -530,13 +538,14 @@ class DiffusionPredictor(Predictor):
             )  # already (K, N, H, 2)
         return samples.cpu().numpy() * arena
 
-    def predict(self, obs: Observation) -> PredictorOutput:
+    def predict(self, obs: Observation, noise=None) -> PredictorOutput:
         m = len(obs.agent_kind)
         hist, kind, state, map_patch, vis = self._tensors(obs)
         samples = ddim_sample(
             self.model, self.schedule, hist, kind, state,
             n_samples=self.n_samples, n_steps=self.sample_steps,
             map_patch=map_patch, vis=vis, target_scale=self.target_scale,
+            noise=noise,
         )[0]                                   # (K, N, H, 2) normalised
         samples = samples.cpu().numpy() * float(obs.arena)
 

@@ -84,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--seed", type=int, default=None,
         help="pin one scene seed instead of scanning",
     )
-    p_rob.add_argument("--max-steps", type=int, default=4000)
+    p_rob.add_argument("--max-steps", type=int, default=6000)
     p_rob.add_argument("--barrier", choices=["all", "robot", "none"], default="all")
     p_rob.add_argument("--planner", choices=["orca", "fixed-radius", "joint"],
                        default="fixed-radius")

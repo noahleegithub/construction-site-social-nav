@@ -39,11 +39,11 @@ class DemoCase:
 
 DEFAULT_CASES = [
     DemoCase("social_navigation", "Robot crosses the site while agents work and travel.",
-             encounter="any"),
+             encounter="any", seed=11),
     DemoCase("human_encounter", "Robot passes close to a human worker (needs yielding).",
-             encounter="human"),
+             encounter="human", seed=7),
     DemoCase("vehicle_encounter", "Robot encounters heavy machinery on a shared corridor.",
-             encounter="vehicle"),
+             encounter="vehicle", seed=1),
 ]
 
 
@@ -62,8 +62,9 @@ def site_trial(
                 continue
             min_dist = min(min_dist, float(np.linalg.norm(env.robot.pos - agent.pos)))
         if info.robot_reached_goal:
-            reached = True
-            break
+            if not env.advance_robot_goal():
+                reached = True
+                break
     return {
         "seed": scene.seed,
         "reached": reached,
@@ -120,7 +121,7 @@ def run_demo(
     case: DemoCase,
     out_dir: str | os.PathLike = "figures",
     barrier_mode: str = "all",
-    max_steps: int = 4000,
+    max_steps: int = 6000,
     animate_steps: int = 600,
     animate: bool = True,
     seed_attempts: int = 4,
@@ -130,14 +131,15 @@ def run_demo(
     seed: int | None = None,
 ) -> dict:
     """Run one demo case: rank seeds, confirm on the Robotarium, then plot it."""
-    if seed is not None:
-        # Pinned seed: skip the scan so the shipped site demos are reproducible
-        # even when the ranking heuristics change.
-        probe = robotarium_scene(seed=int(seed), num_agents=case.num_agents)
+    # A pinned seed (from the call or the case definition) skips the scan; the
+    # shipped cases pin seeds that also pass the hardware submission settings.
+    pinned = int(seed) if seed is not None else (int(case.seed) or None)
+    if pinned is not None:
+        probe = robotarium_scene(seed=pinned, num_agents=case.num_agents)
         ranked = [
             site_trial(probe, case.encounter, steps=max_steps, planner=planner)
         ]
-        ranked[0]["seed"] = int(seed)
+        ranked[0]["seed"] = pinned
     else:
         ranked = rank_seeds(
             case.encounter, case.num_agents, n_seeds=n_seeds, exclude=exclude,
@@ -151,6 +153,13 @@ def run_demo(
     robotarium = None
     chosen = None
     fallback = None
+    def _clean(r) -> bool:
+        return (
+            r.reached_goal
+            and r.validation.get("robots_too_close", 0) == 0
+            and r.validation.get("robots_outside_boundaries", 0) == 0
+        )
+
     for stats in ranked[:seed_attempts]:
         candidate = robotarium_scene(seed=stats["seed"], num_agents=case.num_agents)
         result = run_robotarium_trial(
@@ -160,10 +169,16 @@ def run_demo(
         record = (stats, candidate, result)
         if fallback is None:
             fallback = record
-        if result.reached_goal and result.validation.get("robots_too_close", 0) == 0:
+        if _clean(result):
             chosen = record
             break
-        if chosen is None and result.reached_goal:
+        # Fall back to a reached run with no platform boundary violation before
+        # accepting one that leaves the arena.
+        if (
+            chosen is None
+            and result.reached_goal
+            and result.validation.get("robots_outside_boundaries", 0) == 0
+        ):
             chosen = record
     chosen = chosen or fallback
     stats, _, robotarium = chosen
@@ -177,9 +192,12 @@ def run_demo(
         scene, out_dir, name=f"demo_{case.name}", planner=planner, steps=4000
     )
     if animate:
+        # Always cover the whole trial: the rollout stops when the last goal is
+        # reached, and long trials are decimated to ``animate_steps`` frames
+        # rather than truncated in time.
         paths += animate_trial(
             scene, out_dir, name=f"demo_{case.name}", planner=planner,
-            steps=animate_steps, fps=10, dpi=90,
+            steps=max_steps, max_frames=animate_steps, fps=10, dpi=90,
         )
 
     return {
@@ -193,8 +211,12 @@ def run_demo(
         "site": summary,
         "robotarium": {
             "reached": robotarium.reached_goal,
+            # ``t`` is control-loop time on the Robotarium clock (dt below);
+            # ``site.t`` above is the site-frame clock (C.DT = 0.5 s).
             "t": robotarium.t,
+            "dt": robotarium.dt,
             "steps": robotarium.steps,
+            "loop_steps": robotarium.loop_steps,
             "validation": robotarium.validation,
             "site_collision_steps": robotarium.n_collision_steps,
         },

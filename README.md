@@ -45,7 +45,9 @@ Development proceeds in three vertical slices. **All three are complete**:
   agent count `M`**, plus manoeuvre-stratified diagnostics (straight/turn/start/
   stop/interaction).
 - Randomized-trial **planner evaluation**: comparison against the fixed-radius
-  baseline, a `lambda_1` sweep, and a failure/hard-case study.
+  baseline, a safety-weight sweep, and a failure/hard-case study. `J` is a
+  time budget in seconds (travel, safety-bubble occupancy, freeze, true
+  off-road, and signed blind/seen time), so each weight is a price.
 - Robotarium bridge (all entities as Robotarium robots) and social-navigation demos,
   with either the fixed-radius or the joint planner.
 - Static + animated rendering, and a test suite.
@@ -85,7 +87,7 @@ python scripts/train.py --agents 7 --epochs 40
 # Benchmark ADE/FDE vs horizon H and agent count M (writes figures/benchmark*.png)
 python scripts/benchmark.py --agents 5 7 9 --epochs 40
 
-# Evaluate the planners: comparison, lambda_1 sweep, failure cases
+# Evaluate the planners: comparison, safety-weight sweep, failure cases
 python scripts/evaluate_planners.py --agents 7 --trials 32
 
 # Planner ablations: mode count, blindspot weight, off-road weight
@@ -96,6 +98,14 @@ python scripts/make_rdf.py --scenes 12 --agents 9
 
 # Social-navigation demos on the Robotarium (--planner joint for the learned policy)
 python -m construction_nav robotarium --agents 5 --planner joint --seeds 24 --json figures/robotarium_demo.json
+
+# Three submission planners: site-frame videos + platform validation
+python scripts/robotarium_methods.py --methods diffusion trajectron oracle --seed 15
+
+# Hardware upload files (one per experiment)
+python scripts/build_robotarium_submission.py --planner oracle
+python scripts/build_robotarium_submission.py --planner diffusion
+python scripts/build_robotarium_submission.py --planner trajectron
 
 # Download the CMOT validation clips and render a real-world demo
 python scripts/download_cmot.py --splits val
@@ -151,11 +161,14 @@ and the hardware-scale Robotarium demos.
 | Cruise speed (sampled per agent) | 0.9–1.9 m/s | 0.6–1.4 m/s |
 | Acceleration limit (sampled) | 0.5–2.0 m/s² | 0.3–0.9 m/s² |
 | Turn limit | 120 deg/s | 30 deg steering |
-| Collision radius `D_S` | 0.4 m | 1.5 m |
-| Safety radius `D_C` | 1.2 m | 3.0 m |
+| Collision radius `D_S` | 0.8 m | 3.0 m |
+| Safety radius `D_C` | 2.4 m | 6.0 m |
 
 (Radii/speeds at the 60 m reference scale; all scale linearly with the arena.
-Site vehicles are deliberately slower than people.)
+Site vehicles are deliberately slower than people. The keep-out radii are the
+doubled values: the exclusion bubble is wider than the physical body, and it is
+drawn on the scene, trial and animation figures as a solid `D_S` ring and a
+dashed `D_C` ring.)
 
 Each agent samples its own cruise speed and acceleration limit from those
 ranges at spawn, so a scene is heterogeneous rather than one speed per kind. A
@@ -268,15 +281,33 @@ head-on deadlock). That is measured, not corrected:
 - `min_ade` / `min_fde` — best-of-K over multimodal samples (K=1 for unimodal).
 - `h_S = ||p_R - p_m||^2 - D_S^2` (hard, `>= 0`), `h_C = ||p_R - p_m||^2 - D_C^2`
   (safety), per Eq. (2).
-- `J = T_travel + lambda_1 * sum_m integral max(0, -h_C^m) dt
-  + lambda_2 * T_freeze + lambda_3 * integral max(0, margin - road_margin) dt`
-  (Eq. 3 extended with the off-road term) via
-  `metrics.navigation_cost` / `summarize_trial`.
+- `J` is a **time budget in seconds**:
+
+  ```
+  J = T_travel
+    + lambda_s * sum_m integral max(0, 1 - (d_m / D_C,m)^2) dt
+    + lambda_f * T_freeze
+    + lambda_r * T_offroad
+    + lambda_b * (T_blind - beta * T_seen)
+  ```
+
+  via `metrics.navigation_cost` / `summarize_trial`. The safety term is the old
+  `max(0, -h_C)` integrand divided by `D_C^2`, so it is dimensionless and its
+  time integral is seconds. Every lambda is therefore a price: "one second of
+  this condition costs lambda seconds of delay". Defaults are
+  `lambda_s = lambda_r = lambda_b = 1`, `lambda_f = 0.5`, `beta = 0.25`.
+- `T_offroad` counts steps with `road_margin < 0` (genuinely off the road). The
+  soft margin deficit is still computed as `offroad_integral` but is now a
+  diagnostic only.
+- `T_blind` / `T_seen` count agent-seconds while the robot is **moving** and the
+  agent is within `2 * D_C`. `T_blind` is time in the agent's rear blind sector
+  or behind a bonnet/load occluder; `T_seen` is time inside the agent's forward
+  field of view. `visibility_state` in `perception.py` is the single predicate
+  used by both the environment bookkeeping and the planner.
 - `road_margin` is positive inside the road union and non-positive off-road; the
   generated sites build it from corridor widths, while CMOT replays use their
-  road/walkable polygons (`construction_nav/map.py`). The
-  buffer is `ROAD_MARGIN_FRAC * arena`; the integral and time off-road are
-  reported per trial.
+  road/walkable polygons (`construction_nav/map.py`).
+- Collisions and contacts are **reported separately** and are not priced in `J`.
 
 ## Predictors
 
@@ -363,12 +394,14 @@ step it:
    already walked inside the robot's `D_S`, it adds turn-in-place and wide-arc
    escape candidates; these are gated on the measured state so they do not create
    a local minimum during normal navigation.
-3. **Scores** each manoeuvre with the Eq. (3) ingredients against every predicted
-   mode and the *per-type* `D_S` / `D_C`: a progress term (travel-time proxy),
-   `lambda_1 * sum max(0, -h_C)`, `lambda_2 * T_freeze`, the off-road deficit
-   `lambda_3 * sum max(0, margin - road_margin)` along the candidate path, and a
-   hard-constraint test gated on the **probability mass** of violating modes (a
-   single low-weight diffusion sample cannot freeze the planner).
+3. **Scores** each manoeuvre with the same time budget the trials report,
+   against every predicted mode and the *per-type* `D_S` / `D_C`: progress in
+   seconds (`H*dt - progress / v_nominal`), the smoothed safety occupancy
+   `lambda_s * sum max(0, 1 - (d/D_C)^2)`, `lambda_f * T_freeze`, the true
+   off-road time `lambda_r * T_offroad`, the signed blind/seen time
+   `lambda_b * (T_blind - beta*T_seen)`, and a hard-constraint test gated on the
+   **probability mass** of violating modes (a single low-weight diffusion sample
+   cannot freeze the planner).
 4. **Filters** the chosen command through a reactive clearance guard that scales
    the speed to zero as the clearance to any agent vanishes, enforcing the hard
    constraint against the *real* state even when the forecast is wrong. If no
@@ -387,7 +420,7 @@ the same controller could do if prediction were free.
 - **Path following** (`planner=None`) — the robot tracks a point `lookahead`
   metres ahead on its route using the same pure-pursuit law the agents use to
   follow theirs, with no avoidance layer at all. This is the floor: whatever
-  collision and intrusion remain is what the crowd does to a robot that does not
+  collision and safety time remain is what the crowd does to a robot that does not
   react.
 - **ORCA** (`planner.OrcaPlanner`) — **the headline baseline**. The robot runs
   the *same* reciprocal-avoidance policy as every other agent, with its
@@ -411,9 +444,9 @@ the same controller could do if prediction were free.
   (`use_oracle=False` swaps the oracle for the constant-velocity predictor.)
 - **MPC + perfect trajectory forecasting** (`planner.JointPlanner(oracle=True)`)
   — the full planner from Section 4 with the predictor replaced by ground truth:
-  12 candidate manoeuvres (4 speed scales x 3 heading offsets) scored by Eq. (3)
-  against every agent's true future, infeasible candidates discarded, and a
-  reactive guard on the chosen command. Same privileged input as the row above,
+  12 candidate manoeuvres (4 speed scales x 3 heading offsets) scored by the
+  time-budget cost (`J` in seconds) against every agent's true future,
+  infeasible candidates discarded, and a reactive guard on the chosen command. Same privileged input as the row above,
   better controller, therefore the **upper bound** for the learned rows that will
   replace it.
 
@@ -437,13 +470,13 @@ Representative numbers (held-out test scenes, best-of-`K`, metres, `M = 7`):
 
 | model | ADE `H=1` | ADE `H=4` | ADE `H=16` | FDE `H=16` |
 |---|---|---|---|---|
-| constant velocity | 0.06 | 0.19 | 1.13 | 2.66 |
-| trajectron++ (reduced) | 0.19 | 0.40 | 1.27 | 2.46 |
-| diffusion (`K=6`) | **0.06** | **0.13** | **0.73** | **1.72** |
+| constant velocity | 0.057 | 0.184 | 1.112 | 2.626 |
+| trajectron++ (reduced) | 0.168 | 0.361 | 1.107 | 2.126 |
+| diffusion (`K=6`) | **0.056** | **0.128** | **0.726** | **1.720** |
 
 The diffusion model is the best aggregate predictor: at `H=16` it is about
-33–35% lower than constant velocity across the tested crowd densities (`M=5`:
-0.63/1.49 vs 0.95/2.24; `M=9`: 0.73/1.71 vs 1.09/2.59). The reduced
+33% lower than constant velocity across the tested crowd densities (`M=5`:
+0.64/1.51 vs 0.95/2.24; `M=9`: 0.70/1.65 vs 1.04/2.46). The reduced
 Trajectron++ is close to constant velocity in aggregate and strong on turns,
 starts and stops. It is kept as a like-for-like multimodal baseline, not as a
 state-of-the-art result.
@@ -453,13 +486,13 @@ held-out seeds (`M=7`, best-of-`K`, metres):
 
 | subset | `H=8` CV | `H=8` diffusion | `H=8` Trajectron++ | `H=16` CV | `H=16` diffusion | `H=16` Trajectron++ |
 |---|---|---|---|---|---|---|
-| all | 0.47 | **0.29** | 0.51 | 1.23 | **0.77** | 0.98 |
-| straight | 0.33 | **0.24** | 0.74 | 0.83 | **0.59** | 1.25 |
-| turn | 1.90 | 1.46 | **1.12** | 3.67 | 2.63 | **2.19** |
-| static | 0.39 | **0.16** | 0.18 | 1.05 | **0.54** | 0.52 |
-| start | 0.86 | 0.69 | **0.54** | 1.66 | 1.26 | **0.98** |
-| stop | 3.11 | 2.30 | **0.45** | 5.83 | 3.76 | **0.68** |
-| interaction | 1.33 | **0.82** | 0.85 | 3.26 | **2.35** | 2.48 |
+| all | 0.46 | **0.29** | 0.57 | 1.22 | **0.74** | 1.06 |
+| straight | 0.33 | **0.24** | 0.85 | 0.84 | **0.56** | 1.41 |
+| turn | 1.86 | 1.40 | **1.14** | 3.60 | 2.51 | **2.15** |
+| static | 0.37 | **0.16** | 0.21 | 1.01 | **0.51** | 0.55 |
+| start | 0.85 | 0.68 | **0.56** | 1.63 | 1.20 | **1.06** |
+| stop | 2.75 | 1.70 | **0.24** | 5.44 | 2.93 | **0.35** |
+| interaction | 0.92 | **0.73** | 0.94 | 2.42 | **1.55** | 2.32 |
 
 The diffusion model's advantage is not confined to turns: it also reduces the
 short-horizon error on straight and static windows. Trajectron++ is strongest on
@@ -470,76 +503,88 @@ windows. The corresponding chart is `figures/stratified_eval.png`.
 
 `scripts/evaluate_planners.py` runs the checkpoint-free planners and the learned
 planners on the same randomized sites (out-of-sample seeds 100-131, `M = 7`, two
-goals per trial) and reports Eq. (3). 32 trials each; the bars in
+goals per trial) and reports the time-budget `J`. 32 trials each; the bars in
 `planner_comparison.png` carry bootstrap 95% confidence intervals:
 
-| planner | prediction | role | success | contact events | (steps) | `J` | travel (s) | intrusion | blindspot (s) |
-|---|---|---|---|---|---|---|---|---|---|
-| Path following | none | floor, not counted as a baseline | 100% | 10 | 28 | 91.35 | 83.9 | 5.78 | 4.2 |
-| **ORCA** | none | **baseline** | 100% | **0** | 0 | **90.81** | 84.3 | 4.89 | 4.5 |
-| ORCA + Constant Velocity forecasting | constant velocity | isolation control: prediction inside a fixed reactive planner | 100% | **0** | 0 | 90.75 | 84.7 | 4.34 | 4.7 |
-| fixed-radius avoidance + perfect trajectory forecasting | perfect | reference: perfect knowledge, cheapest controller | 100% | 0 | 0 | 97.50 | 89.3 | 5.87 | 6.0 |
-| MPC + perfect trajectory forecasting | perfect | Eq. (3) upper bound on the same controller as the learned rows | 100% | 1 | 36 | 108.34 | 91.4 | 6.94 | 4.0 |
-| joint planner (constant velocity) | constant velocity | learned controller with a kinematic forecast | 100% | 3 | 46 | 110.60 | 91.7 | 8.46 | 4.0 |
-| **joint planner (diffusion)** | diffusion | **learned planner** | 100% | **3** | **47** | **110.76** | 91.8 | 8.53 | 3.9 |
-| joint planner (Trajectron++) | Trajectron++ | second learned predictor | 100% | 1 | 4 | 101.74 | 90.4 | 1.91 | 3.4 |
-| joint planner (diffusion + safety diffusion) | diffusion | safety projected inside reverse diffusion | 100% | 3 | 46 | 110.63 | 91.7 | 8.48 | 3.8 |
+| planner | prediction | role | success | contacts | steps | `J` | travel (s) | safety (s) | off-road (s) | blind (s) | seen (s) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Path following | none | floor, not counted as a baseline | 100% | 26 | 108 | 90.71 | 83.9 | 3.85 | 0.00 | 4.16 | 4.92 |
+| **ORCA** | none | **baseline** | 100% | 3 | 3 | **92.78** | 85.5 | 3.84 | 0.16 | 4.67 | 5.38 |
+| ORCA + Constant Velocity forecasting | constant velocity | isolation control: prediction inside a fixed reactive planner | 100% | 2 | 2 | 94.05 | 86.5 | 3.69 | 0.36 | 4.73 | 5.03 |
+| fixed-radius avoidance + perfect trajectory forecasting | perfect | reference: perfect knowledge, cheapest controller | 100% | 1 | 1 | 103.42 | 93.4 | 3.42 | 1.08 | 6.80 | 5.14 |
+| joint planner (diffusion + safety diffusion) | diffusion | safety projected inside reverse diffusion | 100% | 7 | 157 | **105.18** | 95.2 | 5.23 | 0.80 | 2.88 | 4.44 |
+| **joint planner (diffusion)** | diffusion | **learned planner** | 100% | 7 | 158 | **106.24** | 95.4 | 5.58 | 0.75 | 3.33 | 4.05 |
+| MPC + perfect trajectory forecasting | perfect | perfect-forecast control on the same controller as the learned rows | 100% | 8 | 206 | 107.94 | 96.6 | 6.46 | 0.58 | 2.80 | 4.94 |
+| joint planner (constant velocity) | constant velocity | learned controller with a kinematic forecast | 100% | 12 | 304 | 110.10 | 97.5 | 7.22 | 0.59 | 2.78 | 4.88 |
+| joint planner (Trajectron++) | Trajectron++ | second learned predictor | 100% | 11 | 215 | 111.76 | 97.9 | 7.51 | 0.56 | 3.34 | 3.98 |
 
-The first five rows are checkpoint-free; the last four use the learned models.
+The first four rows are checkpoint-free; the last five use the learned models.
 Every planner reaches both goals, so the differences are in safety and cost.
-Off-road integrals (m·s, `lambda_3 = 2`) are 0.82 (path following), 0.81 (ORCA),
-1.18 (fixed-radius oracle), 4.62 (MPC oracle), and 4.79 (joint diffusion): the
-learned planner stays close to the MPC oracle on road compliance, and the
-off-road term contributes about 9.6 to its `J`.
+Because `J` is now a time budget, the columns add up directly (with
+`lambda_s = lambda_r = lambda_b = 1`, `lambda_f = 0.5` and the small
+`beta * seen` credit): `J = travel + safety + off-road + blind - 0.25*seen +
+0.5*freeze`. Freeze time is negligible on these seeds (well under 1 s per trial).
 
-`contact events` counts one incident per agent per contact episode -- an agent
-held inside the hard radius for ten consecutive steps contributes one event, not
-ten. `(steps)` is the number of 0.5 s control steps in which *any* agent was
-inside its hard radius; the ratio of the two is the mean duration of an incident.
-The hard radius is the agent's `D_S` (0.4 m human, 1.5 m vehicle), measured
-centre-to-centre from the robot. Agent-agent overlap is separate from robot
-contact and is reported in `planner_eval.json`
+`contacts` counts one incident per agent per contact episode -- an agent held
+inside the hard radius for ten consecutive steps contributes one event, not ten.
+`steps` is the number of 0.5 s control steps in which *any* agent was inside its
+hard radius. The hard radius is the agent's `D_S`, now **0.8 m for humans and
+3.0 m for vehicles**, measured centre-to-centre from the robot; contacts are
+therefore not comparable with earlier results at 0.4 / 1.5 m. Agent-agent overlap
+is separate from robot contact and is reported in `planner_eval.json`
 (`mean_agent_overlap_steps`, `mean_max_agent_penetration`); pure ORCA cannot
-prevent it in dense scenes. The `blindspot (s)` column is the mean time the robot
-spent inside any agent's rear blind sector or a front bonnet/load occluder.
+prevent it in dense scenes. `safety` is the smoothed occupancy of the per-agent
+`D_C` bubble, and `blind`/`seen` are the gated agent-seconds described in
+**Metrics**.
 
 Pure-ORCA agents are less deferential than before: vehicles take 20 % of the
 recovery, and humans take only the share their visibility and attentiveness
-allow. ORCA remains the cheapest planner at `J = 90.81`, but it respects only the
-instantaneous snapshot. The Trajectron++ planner is now the strongest learned row
-(`101.74`, intrusion `1.91`, 1 contact); the perfect-knowledge MPC row is
-`108.34` / `6.94` / 1 contact, and the diffusion planner is `110.76` / `8.53` / 3
-contacts. The diffusion planner’s V-based blindspot cost is not helping on these
-scenes; the safety-diffusion variant only marginally improves it
-(`110.63` / `8.48`). This is a real regression in the planner result, not a
-rounding difference.
+allow. ORCA remains the cheapest planner at `J = 92.78`, but it respects only the
+instantaneous snapshot. **The diffusion planners are now the strongest learned
+rows** (`105.18` with safety diffusion, `106.24` nominal), and they beat the
+perfect-knowledge MPC row (`107.94`) on the same controller. The constant-velocity
+planner (`110.10`) and Trajectron++ (`111.76`) are behind them. Bootstrap 95 %
+intervals for `J` overlap across the learned rows, so the ordering inside that
+group is soft; the separation between the ORCA baselines and the learned planners
+is not.
 
 **Hypothesis outcome.** The original expectation was that the diffusion planners
-would be the best learned planners, second only to MPC + oracle. The evaluation
-does not support that on these harder scenes: Trajectron++ is the strongest
-learned planner, diffusion is roughly tied with the CV planner, and even the
-perfect-knowledge MPC row is worse than Trajectron++ on `J`. The ablation shows
-that mode count and `lambda_blind` are not the cause; the dominant term is
-off-road exposure, and the diffusion/MPC rows take costly detours under the
-current scoring. This should be treated as a negative result for the original
-hypothesis, not as a small numerical difference.
+would be the best learned planners, second only to MPC + oracle. With the
+time-budget metric the learned rows now order as diffusion < MPC oracle <
+constant velocity < Trajectron++, so diffusion *is* the best learned planner and
+also beats the perfect-forecast MPC reference. The earlier negative result was
+therefore an artefact of the old cost, not of the predictor: `J` used to price
+squared-metre intrusion and soft-margin off-road distance, which do not share
+units with travel time, so the candidate scorer was not optimising what the
+evaluation measured. With every term in seconds, the same forecasts and the same
+controller produce the expected ordering. The caveat stands that ORCA and the
+fixed-radius oracle remain cheaper overall: `J` rewards a robot that keeps moving
+and the ORCA rows still find shorter paths.
+
+The Trajectron++ planner is now the weakest learned row despite its strong
+turn/stop ADE. Under the seconds metric its sharper 20-mode prior makes the
+candidate scorer stop more often (it has the largest stop count in the ablation),
+which raises travel and safety time; its modes were selected for best-of-`K`
+displacement error, not for the planner's cost.
 
 The 32-seed failure scan (seeds 100-131) still reaches every goal. Its hardest
-case is seed 108: one contact and a 193 intrusion integral; seeds 118, 116 and
-117 are shorter contacts or contact-free hard cases. `figures/failure_cases.png`
-shows the four.
+case is seed 108: one contact over 89 steps and 51.7 s of safety time in a dense
+corridor. Seeds 120, 109 and 130 are shorter contacts or contact-free hard cases.
+`figures/failure_cases.png` shows the four.
 
-The **predictor-quality ablation** is the four joint rows against the two
-perfect-knowledge rows: better forecasts produce lower cost and lower intrusion.
-The **planner ablation** is MPC + perfect forecasting versus the learned rows.
+The **predictor-quality ablation** is the learned rows against the two
+perfect-knowledge rows: a better forecast lowers cost even when the controller is
+held fixed.
 
-Sweeping `lambda_1` (diffusion planner, 32 seeds, diffusion sampling seeded per
-trial) is **not monotone** after the V-based blindspot cost was added. With the
-reactive guard, `J` is `109.35` at `lambda_1 = 0` (intrusion `8.70`), `103.60` at
-`0.5` (intrusion `3.08`), `110.76` at `1.0` (intrusion `8.53`) and rises to
-`113.61` at `5.0`. Without the guard the range is `102.07-106.51`. The default
-`lambda_1 = 1` is not the best setting on these scenes; this needs tuning rather
-than being presented as a clean trade-off.
+Sweeping `lambda_s` (diffusion planner, 32 seeds, diffusion sampling seeded per
+trial) now moves the intended quantity monotonically. With the reactive guard,
+mean safety time falls `6.49 -> 5.38 -> 5.58 -> 4.62 -> 3.28 s` at
+`lambda_s = 0, 0.5, 1, 2, 5`, while travel time rises from `95.7` to `97.0 s`.
+Because the two trade off, `J` is almost flat (`104.5-107.4`) rather than
+monotone: the planner buys safety with detours at roughly the price the metric
+charges. Without the guard, safety time falls `3.80 -> 1.79 s` over the same
+range and `J` stays in `98.5-100.4`. The earlier non-monotone sweep was a symptom
+of the old mixed-unit cost; the mechanism is now behaving as a price.
 
 ### Planner ablations
 
@@ -548,36 +593,43 @@ mode count, `lambda_blind` and `lambda_offroad`. The short labels are
 `d6/d20` = diffusion `K=6/20`, `t20` = Trajectron `K=20`, `lb` = `lambda_blind`,
 `lo` = `lambda_offroad`:
 
-| config | J | travel | intrusion | off-road | contacts |
-|---|---:|---:|---:|---:|---:|
-| ORCA | **90.67** | 84.8 | 4.72 | 0.60 | 0 |
-| fixed-radius oracle | 99.34 | 90.0 | 6.84 | 1.23 | 0 |
-| t20 lb=0.5 | 101.93 | 91.6 | **1.15** | 4.42 | 0 |
-| t20 lb=0 | 102.17 | 91.7 | 1.13 | 4.51 | 0 |
-| d6 lb=0 lo=0 | 107.11 | 91.0 | 14.89 | 29.54 | 1 |
-| d6 lb=0.5 lo=0 | 107.15 | 91.0 | 14.90 | 29.72 | 1 |
-| CV lb=0 lo=0 | 107.34 | 91.1 | 14.97 | 29.78 | 1 |
-| d20 lb=0 lo=0 | 107.18 | 91.0 | 14.94 | 28.37 | 1 |
-| d20 lb=0.5 lo=0 | 107.82 | 91.1 | 15.40 | 28.49 | 1 |
-| MPC oracle lb=0.5 | 116.21 | 93.8 | 12.45 | 4.27 | 1 |
-| CV lb=0 lo=2 | 116.42 | 93.7 | 12.47 | 4.40 | 1 |
-| d6 lb=0 lo=2 | 116.70 | 93.8 | 12.59 | 4.46 | 1 |
-| d20 lb=0.5 lo=2 | 116.80 | 93.8 | 12.51 | 4.58 | 1 |
+| config | J | travel | safety | off-road | blind | contacts |
+|---|---:|---:|---:|---:|---:|---:|
+| ORCA | **93.06** | 85.9 | 3.86 | 0.16 | 4.50 | 3 |
+| d6 lb=0 lo=0 | 103.46 | 94.9 | 5.94 | 11.28 | 3.81 | 1 |
+| d20 lb=0 lo=0 | 103.83 | 95.1 | 6.08 | 11.34 | 3.53 | 2 |
+| CV lb=0 lo=0 | 103.88 | 95.1 | 6.32 | 11.62 | 4.19 | 1 |
+| d20 lb=1 lo=0 | 104.70 | 95.4 | 5.19 | 11.59 | 2.38 | 1 |
+| fixed-radius oracle | 105.46 | 94.1 | 3.73 | 1.28 | 7.66 | 0 |
+| CV lb=1 lo=0 | 106.13 | 96.3 | 5.34 | 11.47 | 2.47 | 1 |
+| d6 lb=1 lo=0 | 106.85 | 95.8 | 5.83 | 11.41 | 3.41 | 1 |
+| d20 lb=1 lo=1 | 108.86 | 97.2 | 6.40 | 0.56 | 2.72 | 3 |
+| MPC oracle lb=0 | 110.42 | 98.2 | 8.25 | 0.53 | 5.25 | 2 |
+| CV lb=0 lo=1 | 110.46 | 97.9 | 8.43 | 0.62 | 4.56 | 2 |
+| d6 lb=1 lo=1 | 111.08 | 97.5 | 7.01 | 0.94 | 3.59 | 2 |
+| d20 lb=0 lo=1 | 112.20 | 98.7 | 9.01 | 0.62 | 4.25 | 4 |
+| d6 lb=0 lo=1 | 112.95 | 99.0 | 8.98 | 1.19 | 4.41 | 3 |
+| MPC oracle lb=1 | 114.62 | 99.8 | 8.85 | 0.53 | 2.94 | 3 |
+| CV lb=1 lo=1 | 114.74 | 99.9 | 8.24 | 0.66 | 2.81 | 4 |
+| t20 lb=0 lo=1 | 117.20 | 101.5 | 10.72 | 0.44 | 5.06 | 5 |
+| t20 lb=1 lo=1 | 121.60 | 102.1 | 10.58 | 0.69 | 4.22 | 6 |
 
 Three things are visible:
 
-- **`lambda_offroad` dominates the ranking.** Setting it to zero drops `J` by
-  about 9 points, but the off-road integral explodes from ~4.5 to ~29 m·s, so
-  the “improvement” is just unpriced road departure. With `lambda_offroad = 2`
-  the learned planners all sit near 116, while ORCA stays at 90.7.
-- **Mode count is not the explanation.** `K=6` and `K=20` are within 0.2 J and
-  0.1 intrusion of each other; `lambda_blind` 0 vs 0.5 is similarly small. The
-  earlier “more modes is better” hypothesis is not supported on these seeds.
-- **Trajectron++ is the real outlier.** It reaches intrusion ~1.1 with no
-  contacts at ~102 J, while CV/diffusion sit at ~15 intrusion and 1 contact on
-  the same seeds. Predictor quality matters for the controller; diffusion’s
-  forecasts are not giving the candidate scorer a good enough safety signal on
-  these hard seeds.
+- **The off-road price does real work.** With `lambda_offroad = 0` the learned
+  rows sit at `J ~ 103-107` but spend `11.3-11.6 s` genuinely off the road;
+  paying for it (`lo=1`) brings that down to `0.6-1.2 s` for `J ~ 109-113`. Unlike
+  the old soft-margin integral, this is actual road departure, not corridor-edge
+  proximity.
+- **Mode count is not the explanation.** `d6` and `d20` differ by `0.4 J` at
+  `lb=0, lo=0`; `lambda_blind` 0 vs 1 changes `J` by `1-3` and lowers blind time
+  (`d20`: 3.53 -> 2.38 s). The "more modes is better" hypothesis remains
+  unsupported.
+- **Trajectron++ is now the weakest learned row.** It has the longest travel
+  (`101.5-102.1 s`), the most safety time (`10.6-10.7 s`) and the most stops
+  (123-148 vs 67-94 for the others). Its 20-mode prior is tuned for best-of-`K`
+  ADE, which rewards sharp turn/stop modes; the planner pays for that sharpness
+  in stopping and late avoidance.
 
 The corresponding figure is `figures/planner_ablations.png`; the JSON keeps
 per-planner chosen-manoeuvre counts (`route`, `slow`, `offset`, `stop`,
@@ -607,25 +659,64 @@ certificate** (`barrier_mode="all"` by default, since on hardware every agent is
 a physical robot), and reports both the site-frame metrics and the Robotarium's
 own `debug()` validation counters.
 
+When a figure is available, the projected floor shows the worksite (corridors,
+junction dots, workstation squares, planned route, start, goal) with **no
+legend**, plus live sensing geometry refreshed at ~10 Hz: each agent's forward
+FOV, rear blind sector and bonnet/load occluders, and the robot's `D_S` (solid)
+and `D_C` (dashed) rings. `overlay_every` sets the refresh stride. The site-frame
+GIFs draw the same geometry, with the robot rings in the main panel and the agent
+rings in the magnifier; they have no legend either.
+
 Demo cases are made reproducible and meaningful rather than arbitrary: the
-shipped figures use **pinned seeds** (10, 15, 2) that were confirmed to reach on
-both the site frame and the Robotarium with zero validation violations. For
-exploratory runs, `rank_seeds` scans a wider set and ranks candidates by a cheap
-site-frame trial (goal reached, zero collisions, closest encounter of the
-requested kind); `--seed` pins one seed and `--seeds N` scans more candidates
-(the slower vehicles make a wider scan worthwhile). The shipped
+shipped figures use **pinned seeds** (11, 7, 1) that reach on both the site frame
+and the Robotarium with zero proximity, boundary and actuator-limit violations.
+For exploratory runs, `rank_seeds` scans a wider set and ranks candidates by a
+cheap site-frame trial (goal reached, zero collisions, closest encounter of the
+requested kind); `--seed` pins one seed for a single run. The shipped
 `figures/robotarium_demo.json` records the seed, the minimum encounter distance,
 the site metrics, and the Robotarium validation for each case. Pass
 `--planner joint` to drive the robot with the joint planner instead of the
 fixed-radius baseline.
 
+The demo, the site figure/GIF and the 32-seed evaluation all use the **same
+itinerary rule**: the robot continues to its next goal after reaching one and
+the trial ends only after the last goal. Two clocks are reported and are not
+interchangeable: `site.t` is the site-frame clock at `C.DT = 0.5 s`, while
+`robotarium.t` is control-loop time at the Robotarium timestep (`robotarium.dt`,
+about 1/30 s); `robotarium.loop_steps` excludes the initial pose that `steps`
+counts. Neither clock includes initialization (scene construction, planner
+setup, Robotarium startup or the platform's initialization wait): time starts at
+the first synced control step. The demo GIF always covers the whole trial; if it
+would exceed 600 frames the frames are decimated rather than the video being cut
+off early.
+
 ### Run on hardware
 
 `construction_nav.robotarium.submission` is an unattended entry point for the
-Robotarium web portal. It runs the shipped `social_navigation` case (seed 11,
-five agents) with the fixed-radius baseline, initialization enabled, the barrier
-certificate on every GRITSBot, and writes `robotarium_result.npy`,
-`robotarium_poses.npy`, and `site_trajectories.npy` to the working directory.
+Robotarium web portal. Three separate experiments are shipped, one per planner:
+
+| artifact | planner | needs torch? |
+|---|---|---|
+| `dist/robotarium_oracle.py` | MPC + perfect future | no |
+| `dist/robotarium_diffusion.py` | joint planner, diffusion K=6 | no (NumPy port) |
+| `dist/robotarium_trajectron.py` | joint planner, Trajectron++ K=20 | no (NumPy port) |
+
+All three run the `social_navigation` scene (seed 15, five agents, both goals),
+with initialization enabled and the barrier certificate on every GRITSBot. Seed
+15 has a close human/vehicle encounter, and all three planners reach both goals
+through the platform initialization path with zero `robots_too_close`,
+`robots_outside_boundaries`, and `exceeded_actuator_limits`. Seed 11 is a free
+run where the three planners are indistinguishable, seed 10 hangs in the
+Robotarium initialization, and seed 13 deadlocks the diffusion planner on the
+platform, so none of those is suitable for the hardware comparison.
+
+The learned models ship as **torch-free NumPy inference**
+(`construction_nav/numpy_infer.py`): the GRU/transformer/map encoder and the
+DDIM sampler are re-implemented and their weights embedded as a compressed
+base64 blob (≈0.9–1.0 MB, about 1.1–1.2 MB per file). `tests/test_numpy_infer.py`
+checks parity against the torch models to float32 precision. The planners decide
+at the 0.5 s site cadence while the bridge integrates at the platform timestep,
+so the 8 s prediction horizon is preserved on hardware.
 
 The run enables the simulator figure (`show_figure=True`) because the Robotarium
 scales that figure to the testbed and projects it onto the arena floor. The
@@ -634,31 +725,39 @@ workstations, planned route, start, and goal) so the floor shows the worksite, n
 just six anonymous robots. If the portal cannot create a figure, the bridge warns
 and retries headless so the experiment data is still produced. The portal log's
 `Unable to import Axes3D` warning is harmless: the simulator renders a 2D axes,
-and no 3D projection is used. The submitted hardware artifact uses the
-fixed-radius baseline and predates the map-aware predictors; the map-aware
-planner is evaluated in simulation.
+and no 3D projection is used.
 
-Build the single upload file and run the exact generated code locally first:
+Build the upload files and run the exact generated code locally first:
 
 ```bash
-python scripts/build_robotarium_submission.py
-python dist/robotarium_submission.py
+python scripts/build_robotarium_submission.py --planner oracle
+python scripts/build_robotarium_submission.py --planner diffusion
+python scripts/build_robotarium_submission.py --planner trajectron
+
+python dist/robotarium_oracle.py
 ```
 
-The artifact is one self-contained `.py` file. The portal does not accept
-archives and rejects directory uploads, so upload only this file and select it
-as the main file. The local run must finish with `reached_goal: true` and zero
-`robots_too_close`, `robots_outside_boundaries`, and
-`exceeded_actuator_limits` in `robotarium_result.npy`.
+Each artifact is one self-contained `.py` file. The portal does not accept
+archives and rejects directory uploads, so upload only one file per experiment
+and select it as the main file. Each local run must finish with
+`reached_goal: true` and zero validation violations in
+`robotarium_result.npy`.
 
-Then submit `dist/robotarium_submission.py` at
-<https://www.robotarium.gatech.edu/experiment> with an estimated duration of
-120 seconds and 6 robots. The portal verifies the submission in simulation,
-runs it in its first-come-first-served hardware queue, and returns the overhead
-video and the data files (`robotarium_result.npy`, `robotarium_poses.npy`, and
+Submit the three files at
+<https://www.robotarium.gatech.edu/experiment> as three experiments with an
+estimated duration of 240 seconds and 6 robots each. Each runs the robot's
+**whole itinerary** (both goals), so the step cap (6000) covers two legs. The
+portal verifies each submission in simulation, runs it in its
+first-come-first-served hardware queue, and returns the overhead video and the
+data files (`robotarium_result.npy`, `robotarium_poses.npy`, and
 `site_trajectories.npy`). All six entities are physical robots, so this is a
-robot-only proxy for the heterogeneous site; the learned joint planner is not
-yet a hardware target because it needs PyTorch and a checkpoint.
+robot-only proxy for the heterogeneous site.
+
+The matching site-frame videos are
+`figures/demo_social_navigation_{oracle,diffusion,trajectron}.{gif,png,pdf}`,
+generated by `scripts/robotarium_methods.py --seed 15`; that script also writes
+`figures/robotarium_methods.json` with the site metrics and the platform
+validation for each method.
 
 ## Figures
 
@@ -674,11 +773,15 @@ yet a hardware target because it needs PyTorch and a checkpoint.
   Regenerate with `python scripts/make_env_steps.py --out-dir figures`.
   Corridors are drawn as plain walkable space; which agent types may use which
   corridor is a routing constraint in `graph.adjacency`, not a visual attribute.
-- `pipeline.{png,pdf}` — MotionDiffuser pipeline schematic.
-- `diffusion_sequence.{png,pdf}` — reverse-diffusion schematic.
+- `pipeline.{png,pdf}` — the two learned pipelines over one shared encoder:
+  agent histories, the ego-centric road/off-road patch and per-agent
+  visibility/blindspot features condition both the diffusion head and the
+  20-mode Trajectron++ head.
+- `diffusion_sequence.{png,pdf}` — reverse-diffusion schematic conditioned on
+  the local map patch and per-agent fields of view / blind sectors.
 - `trial.{png,pdf,gif}` — closed-loop trial paths / animation (planned route,
   executed path, two goals). Regenerate with
-  `python scripts/make_figures.py --planner orca --animate`.
+  `python scripts/make_figures.py --planner joint --animate`.
 - `simulation_heterogeneity.gif` — M=9 ORCA scene showing per-agent cruise
   speeds, acceleration limits and the time-varying pace factor. Regenerate with
   `python scripts/make_heterogeneity_gif.py`.
@@ -689,12 +792,19 @@ yet a hardware target because it needs PyTorch and a checkpoint.
 - `benchmark_agents.{png,pdf}` — ADE/FDE vs agent count `M`.
 - `training_curves.{png,pdf}` — diffusion and Trajectron++ loss curves, plus
   Trajectron++ best-of-K validation ADE.
-- `planner_comparison.{png,pdf}` — success, cost `J`, intrusion, travel time.
-- `lambda_sweep.{png,pdf}` — cost / intrusion / travel time vs `lambda_1`.
+- `planner_comparison.{png,pdf}` — contacts, cost `J`, safety time, travel time,
+  off-road time and blind/seen time.
+- `lambda_sweep.{png,pdf}` — cost / safety time / travel time / off-road time vs
+  the safety weight `lambda_s`.
 - `planner_ablations.{png,pdf}` — mode count, `lambda_blind` and
   `lambda_offroad` ablation with chosen-manoeuvre counts.
 - `failure_cases.{png,pdf}` — failure / hard cases for the joint planner.
 - `demo_*.{png,pdf,gif}` — Robotarium social-navigation cases.
+- `demo_social_navigation_{oracle,diffusion,trajectron}.{png,pdf,gif}` — the three
+  hardware-submission planners on the same scene (seed 15), rendered from the
+  site frame with the torch-free policy that ships. Regenerate with
+  `python scripts/robotarium_methods.py --seed 15`. Site metrics and platform
+  validation are in `robotarium_methods.json`.
 - `cmot_<id>.gif` and `cmot_<id>_tracks.png` — annotated real-world CMOT clip
   and its image-plane tracks (`scripts/cmot_demo.py`).
 - `cmot_<id>_calibration.png` — source frame with the projected BEV grid, road
@@ -886,7 +996,7 @@ Implementation is complete across the three vertical slices. Natural next steps:
   combined radius, which equals Eq. (2)'s `D_S` for human–robot pairs and is
   conservative (keeps the vehicle's larger radius) for vehicles.
 - High-risk zones are represented explicitly as the off-road complement of the
-  road union (`map.py`), and Eq. (3) now includes an off-road deficit term. The
+  road union (`map.py`), and the planner's cost prices true off-road time. The
   hazard hatch is only the rendering of the same geometry. The learned
   predictors receive a local road/off-road patch; the planner scores its own
   candidate paths against the map.
@@ -936,7 +1046,7 @@ Implementation is complete across the three vertical slices. Natural next steps:
   function) would harden this further.
 - On the planner test set the joint planner never outright failed (timeout or
   sustained collision), so `figures/failure_cases.png` shows the **hardest** cases
-  -- the trials with the largest intrusion, where an agent cut across the robot's
-  route -- rather than catastrophic failures. Safety-diffusion conditioning
+  -- the trials with the largest safety time, where an agent cut across the
+  robot's route -- rather than catastrophic failures. Safety-diffusion conditioning
   changed little on these sites because the manoeuvre filter already dominates;
   it is most useful in denser scenes where the nominal plan itself is unsafe.

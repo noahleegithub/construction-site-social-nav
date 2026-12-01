@@ -32,7 +32,10 @@ ARTIFACT_NAME = "robotarium_submission.py"
 # import, so include that package explicitly. The learned predictors are
 # deliberately not pulled in: they need PyTorch and are not part of this
 # baseline.
-EXTRA_MODULES = ("construction_nav.predict",)
+EXTRA_MODULES = (
+    "construction_nav.predict",
+    "construction_nav.numpy_infer",
+)
 
 
 def _module_file(name: str) -> tuple[Path, bool] | None:
@@ -138,7 +141,7 @@ def module_order(modules: dict[str, dict]) -> list[str]:
     return list(graphlib.TopologicalSorter(deps).static_order())
 
 
-def render(modules: dict[str, dict], order: list[str]) -> str:
+def render(modules: dict[str, dict], order: list[str], planner: str, weights_b64: str) -> str:
     """Render the single-file bundle."""
     lines = [
         '"""Auto-generated Robotarium hardware submission.',
@@ -184,6 +187,10 @@ def render(modules: dict[str, dict], order: list[str]) -> str:
             "",
             "from construction_nav.robotarium.submission import main",
             "",
+            f"_SUBMISSION = sys.modules['construction_nav.robotarium.submission']",
+            f"_SUBMISSION.PLANNER = {planner!r}",
+            f"_SUBMISSION.WEIGHTS_B64 = {weights_b64!r}",
+            "",
             "if __name__ == '__main__':",
             "    raise SystemExit(main())",
             "",
@@ -200,8 +207,8 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build(out_dir: Path) -> Path:
-    """Write the single-file artifact and return its path."""
+def build(out_dir: Path, planner: str = "fixed-radius") -> Path:
+    """Write the single-file artifact for ``planner`` and return its path."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Remove the zip/staging artifacts produced by earlier versions so they
@@ -213,12 +220,19 @@ def build(out_dir: Path) -> Path:
     if legacy_dir.exists():
         shutil.rmtree(legacy_dir)
 
+    weights_b64 = ""
+    if planner in {"diffusion", "trajectron"}:
+        from construction_nav.numpy_infer import blob_from_checkpoint
+
+        weights_b64 = blob_from_checkpoint(str(ROOT / "checkpoints" / f"{planner}.pt"))
+
     modules = discover_modules()
     order = module_order(modules)
-    source = render(modules, order)
-    compile(source, str(out_dir / ARTIFACT_NAME), "exec")
+    source = render(modules, order, planner, weights_b64)
+    name = ARTIFACT_NAME if planner == "fixed-radius" else f"robotarium_{planner}.py"
+    compile(source, str(out_dir / name), "exec")
 
-    artifact = out_dir / ARTIFACT_NAME
+    artifact = out_dir / name
     artifact.write_text(source, encoding="utf-8")
     return artifact
 
@@ -227,6 +241,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--planner",
+        default="fixed-radius",
+        choices=["fixed-radius", "orca", "oracle", "diffusion", "trajectron"],
+        help="planner to embed (default: fixed-radius)",
     )
     parser.add_argument(
         "--out-dir",
@@ -241,7 +261,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    artifact = build(args.out_dir)
+    artifact = build(args.out_dir, args.planner)
     print(f"artifact: {artifact}")
     print(f"size: {artifact.stat().st_size} bytes")
     print(f"sha256: {_sha256(artifact)}")

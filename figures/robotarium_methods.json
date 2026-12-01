@@ -1,0 +1,119 @@
+{
+  "diffusion": {
+    "seed": 15,
+    "agents": 5,
+    "site": {
+      "reached": true,
+      "t": 169.5,
+      "travel_time": 168.5,
+      "safety_time": 99.88281044331293,
+      "intrusion_integral": 32.106708502666926,
+      "freeze_time": 4.5,
+      "n_collision_steps": 0,
+      "n_collision_events": 0,
+      "offroad_integral": 0.9723264315457055,
+      "offroad_time": 2.0,
+      "blindspot_time": 0.0,
+      "seen_time": 0.0,
+      "J": 272.6328104433129
+    },
+    "figures": [
+      "figures/demo_social_navigation_diffusion.png",
+      "figures/demo_social_navigation_diffusion.pdf",
+      "figures/demo_social_navigation_diffusion.gif"
+    ],
+    "robotarium": {
+      "reached": true,
+      "t": 116.62200000000372,
+      "dt": 0.033,
+      "plan_dt": 0.5,
+      "steps": 3535,
+      "loop_steps": 3534,
+      "n_collision_steps": 0,
+      "validation": {
+        "robots_too_close": 0,
+        "robots_outside_boundaries": 0,
+        "exceeded_actuator_limits": 0
+      }
+    },
+    "wall_time_s": 67.9
+  },
+  "trajectron": {
+    "seed": 15,
+    "agents": 5,
+    "site": {
+      "reached": true,
+      "t": 165.0,
+      "travel_time": 164.0,
+      "safety_time": 156.30116271101502,
+      "intrusion_integral": 66.26882579187958,
+      "freeze_time": 52.0,
+      "n_collision_steps": 10,
+      "n_collision_events": 2,
+      "offroad_integral": 0.6459663463792675,
+      "offroad_time": 3.0,
+      "blindspot_time": 4.5,
+      "seen_time": 0.5,
+      "J": 353.676162711015
+    },
+    "figures": [
+      "figures/demo_social_navigation_trajectron.png",
+      "figures/demo_social_navigation_trajectron.pdf",
+      "figures/demo_social_navigation_trajectron.gif"
+    ],
+    "robotarium": {
+      "reached": true,
+      "t": 125.23500000000405,
+      "dt": 0.033,
+      "plan_dt": 0.5,
+      "steps": 3796,
+      "loop_steps": 3795,
+      "n_collision_steps": 0,
+      "validation": {
+        "robots_too_close": 0,
+        "robots_outside_boundaries": 0,
+        "exceeded_actuator_limits": 0
+      }
+    },
+    "wall_time_s": 45.2
+  },
+  "oracle": {
+    "seed": 15,
+    "agents": 5,
+    "site": {
+      "reached": true,
+      "t": 162.5,
+      "travel_time": 161.5,
+      "safety_time": 80.27842674321947,
+      "intrusion_integral": 23.183235126717385,
+      "freeze_time": 8.0,
+      "n_collision_steps": 0,
+      "n_collision_events": 0,
+      "offroad_integral": 1.2588449392377128,
+      "offroad_time": 0.5,
+      "blindspot_time": 0.0,
+      "seen_time": 0.0,
+      "J": 246.27842674321948
+    },
+    "figures": [
+      "figures/demo_social_navigation_oracle.png",
+      "figures/demo_social_navigation_oracle.pdf",
+      "figures/demo_social_navigation_oracle.gif"
+    ],
+    "robotarium": {
+      "reached": true,
+      "t": 123.32100000000398,
+      "dt": 0.033,
+      "plan_dt": 0.5,
+      "steps": 3738,
+      "loop_steps": 3737,
+      "n_collision_steps": 0,
+      "validation": {
+        "robots_too_close": 0,
+        "robots_outside_boundaries": 0,
+        "exceeded_actuator_limits": 0
+      }
+    },
+    "wall_time_s": 65.1
+  }
+}

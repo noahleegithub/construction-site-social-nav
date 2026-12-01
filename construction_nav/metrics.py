@@ -1,5 +1,10 @@
 """Evaluation metrics: ADE / FDE (Eq. (1)), barrier terms (Eq. (2)), cost J.
 
+``J`` is a time budget in seconds: travel time plus the time spent inside the
+safety bubbles, frozen, truly off the road, and moving through other agents'
+blind sectors (minus a small credit for passing in their view). ``Eq. (3)``'s
+distance integrals are still computed as diagnostics but no longer enter ``J``.
+
 All functions take plain ``numpy`` arrays so they can score any predictor or
 planner without depending on the model implementations.
 
@@ -128,6 +133,18 @@ def intrusion(robot_pos: np.ndarray, agent_pos: np.ndarray, D_C: np.ndarray) -> 
     return np.maximum(0.0, -h)
 
 
+def safety_deficit(distance, D_C) -> np.ndarray:
+    """Smoothed, normalised keep-out occupancy: ``max(0, 1 - (d / D_C)^2)``.
+
+    This is the old ``max(0, -h_C)`` divided by ``D_C^2``, so it is dimensionless
+    and its time integral is in seconds. It equals 1 at the agent's centre and
+    falls smoothly to 0 at ``d = D_C``, with zero gradient at the boundary.
+    """
+    d = np.asarray(distance, dtype=float)
+    dc = np.maximum(np.asarray(D_C, dtype=float), 1e-9)
+    return np.maximum(0.0, 1.0 - (d / dc) ** 2)
+
+
 # ---------------------------------------------------------------------------
 # Navigation cost  (Eq. (3))
 # ---------------------------------------------------------------------------
@@ -135,63 +152,89 @@ def intrusion(robot_pos: np.ndarray, agent_pos: np.ndarray, D_C: np.ndarray) -> 
 
 def navigation_cost(
     travel_time: float,
-    intrusion_integral: float,
+    safety_time: float,
     freeze_time: float,
-    lambda_intrusion: float = 1.0,
+    offroad_time: float = 0.0,
+    blind_time: float = 0.0,
+    seen_time: float = 0.0,
+    lambda_safety: float = 1.0,
     lambda_freeze: float = 0.5,
-    offroad_integral: float = 0.0,
-    lambda_offroad: float = 0.0,
+    lambda_offroad: float = 1.0,
+    lambda_blind: float = 1.0,
+    beta_seen: float = 0.25,
 ) -> float:
-    """``J`` including the road-margin deficit term.
+    """``J`` as a time budget in seconds.
 
-    ``J = T_travel + lambda_1 * integral(max(0, -h_C))
-    + lambda_2 * T_freeze + lambda_3 * offroad_integral``.
+    ``J = T_travel + lambda_s * T_safety + lambda_f * T_freeze
+    + lambda_r * T_offroad + lambda_b * (T_blind - beta * T_seen)``.
+
+    Every term is a duration, so each lambda is a price in seconds of delay per
+    second of the corresponding condition. ``T_safety`` is the smoothed
+    keep-out occupancy ``integral(sum max(0, 1 - (d / D_C)^2) dt)``, i.e. the
+    old Eq. (3) intrusion integrand divided by ``D_C^2``. ``T_blind`` and
+    ``T_seen`` only accrue while the robot is moving and the agent is inside the
+    interaction radius, and ``beta_seen < 1`` keeps the visibility credit from
+    ever outweighing a blind pass.
     """
     return float(
         travel_time
-        + lambda_intrusion * intrusion_integral
+        + lambda_safety * safety_time
         + lambda_freeze * freeze_time
-        + lambda_offroad * offroad_integral
+        + lambda_offroad * offroad_time
+        + lambda_blind * (blind_time - beta_seen * seen_time)
     )
 
 
 def summarize_trial(
     env,
-    lambda_intrusion: float = 1.0,
+    lambda_safety: float = 1.0,
     lambda_freeze: float = 0.5,
     lambda_offroad: float | None = None,
+    lambda_blind: float | None = None,
+    beta_seen: float | None = None,
 ) -> dict:
     """Collapse a finished :class:`~construction_nav.env.ConstructionEnv` run.
 
-    Returns travel/intrusion/freeze/off-road components of Eq. (3) plus collision
-    stats. ``lambda_offroad`` defaults to the configured weight.
+    Returns the time components of Eq. (3) plus collision stats. The legacy
+    distance integrals (``intrusion_integral``, ``offroad_integral``) are kept
+    as diagnostics but no longer enter ``J``.
     """
-    if lambda_offroad is None:
-        from construction_nav import config as C
+    from construction_nav import config as C
 
+    if lambda_offroad is None:
         lambda_offroad = C.LAMBDA_OFFROAD
+    if lambda_blind is None:
+        lambda_blind = C.LAMBDA_BLIND
+    if beta_seen is None:
+        beta_seen = C.BETA_SEEN
     J = navigation_cost(
         env.travel_time,
-        env.intrusion_integral,
+        getattr(env, "safety_time", 0.0),
         env.freeze_time,
-        lambda_intrusion=lambda_intrusion,
+        offroad_time=getattr(env, "offroad_time", 0.0),
+        blind_time=getattr(env, "blindspot_time", 0.0),
+        seen_time=getattr(env, "seen_time", 0.0),
+        lambda_safety=lambda_safety,
         lambda_freeze=lambda_freeze,
-        offroad_integral=getattr(env, "offroad_integral", 0.0),
         lambda_offroad=lambda_offroad,
+        lambda_blind=lambda_blind,
+        beta_seen=beta_seen,
     )
     return {
         "travel_time": env.travel_time,
+        "safety_time": getattr(env, "safety_time", 0.0),
         "intrusion_integral": env.intrusion_integral,
         "freeze_time": env.freeze_time,
-        "offroad_integral": getattr(env, "offroad_integral", 0.0),
         "offroad_time": getattr(env, "offroad_time", 0.0),
+        "offroad_integral": getattr(env, "offroad_integral", 0.0),
+        "blindspot_time": getattr(env, "blindspot_time", 0.0),
+        "seen_time": getattr(env, "seen_time", 0.0),
+        "blindspot_integral": getattr(env, "blindspot_integral", 0.0),
         "n_collision_steps": env.n_collision_steps,
         "n_collision_events": env.n_collision_events,
         "n_agent_overlap_steps": getattr(env, "n_agent_overlap_steps", 0),
         "n_agent_overlap_events": getattr(env, "n_agent_overlap_events", 0),
         "max_agent_penetration": getattr(env, "max_agent_penetration", 0.0),
-        "blindspot_time": getattr(env, "blindspot_time", 0.0),
-        "blindspot_integral": getattr(env, "blindspot_integral", 0.0),
         "n_blindspot_entries": getattr(env, "n_blindspot_entries", 0),
         "collided": env.n_collision_steps > 0,
         "J": J,

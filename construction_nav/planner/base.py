@@ -55,13 +55,25 @@ def unicycle_command(
     return v, omega
 
 
-def oracle_futures(env: ConstructionEnv, horizon: int = C.HORIZON_STEPS) -> np.ndarray:
+def oracle_futures(
+    env: ConstructionEnv,
+    horizon: int = C.HORIZON_STEPS,
+    plan_dt: float | None = None,
+) -> np.ndarray:
     """Ground-truth future agent positions from a cloned environment.
 
     Returns ``(M, H, 2)``. This is the "perfect knowledge" assumption of the
-    fixed-radius planner baseline (Section 5).
+    fixed-radius planner baseline (Section 5). ``plan_dt`` sets the spacing of
+    the predicted steps; the ghost environment is sub-stepped when its own
+    ``dt`` is finer (e.g. on the Robotarium bridge).
     """
+    if plan_dt is None:
+        plan_dt = env.dt
     ghost = copy.deepcopy(env)
+    # Advance the ghost at the planning timestep rather than sub-stepping the
+    # platform integrator. This matches the site-frame oracle (16 x 0.5 s) and
+    # avoids 1/ dt sub-steps per predicted frame on the Robotarium bridge.
+    ghost.dt = float(plan_dt)
     futures = []
     for _ in range(horizon):
         ghost.step(robot_cmd=(0.0, 0.0))

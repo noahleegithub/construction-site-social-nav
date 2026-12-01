@@ -22,6 +22,7 @@ from __future__ import annotations
 import numpy as np
 
 from construction_nav.graph import route_points
+from construction_nav.perception import default_profile
 
 #: Same palette as :data:`construction_nav.render.STYLE`, copied so the hardware
 #: bundle does not pull in the Agg-only renderer.
@@ -35,6 +36,8 @@ _COLORS = {
     "robot": "#27ae60",
     "goal": "#f1c40f",
     "footprint": "0.55",
+    "fov": "#f2c744",
+    "blind": "#c0392b",
 }
 
 
@@ -194,16 +197,96 @@ def draw_site_overlay(ax, transform, scene) -> None:
         label="goal",
         zorder=1.2,
     )
-    labelled += 2
-
-    if labelled:
-        ax.legend(
-            loc="upper left",
-            fontsize=5,
-            framealpha=0.75,
-            borderpad=0.3,
-            handlelength=1.2,
-        )
-
     ax.set_xlim(xlim)
     ax.set_ylim(ylim)
+
+
+def draw_sensing_overlay(ax, transform, scene):
+    """Project live agent sensing geometry and the robot keep-out on the floor.
+
+    Creates the artists once and returns an ``update(env)`` callable that moves
+    them with the live simulation state. The robot's ``D_S`` (solid) and ``D_C``
+    (dashed) rings are drawn around its projected pose; every agent gets its
+    forward FOV, rear blind sector, and bonnet/load occluders. There is no
+    legend: the floor is meant to read as the worksite, not as a chart.
+    """
+    import matplotlib.patches as mpatches
+
+    scale = float(transform.scale)
+    layout = scene.resolved_layout
+    profiles = [
+        agent.profile or default_profile(agent.kind, layout, agent.carrying)
+        for agent in scene.agents
+    ]
+
+    def wedge(radius, color, alpha, hatch=None):
+        patch = mpatches.Wedge(
+            (0.0, 0.0), max(radius, 1e-6), 0.0, 0.0,
+            facecolor=color, edgecolor="none", alpha=alpha, zorder=1.4,
+        )
+        if hatch:
+            patch.set_hatch(hatch)
+        ax.add_patch(patch)
+        return patch
+
+    def ring(radius, linestyle, linewidth, alpha):
+        patch = mpatches.Circle(
+            (0.0, 0.0), max(radius, 1e-6), fill=False,
+            edgecolor=_COLORS["robot"], linestyle=linestyle,
+            linewidth=linewidth, alpha=alpha, zorder=1.5,
+        )
+        ax.add_patch(patch)
+        return patch
+
+    fovs = [wedge(p.fov_range * scale, _COLORS["fov"], 0.18) for p in profiles]
+    blinds = [wedge(p.blind_range * scale, _COLORS["blind"], 0.16) for p in profiles]
+    occluders = [
+        [wedge(s.r_max * scale, _COLORS["blind"], 0.22, hatch="//") for s in p.occluders]
+        for p in profiles
+    ]
+
+    ds = ring(scene.resolved_layout.robot_radii["D_S"] * scale, "-", 1.4, 0.95)
+    dc = ring(scene.resolved_layout.robot_radii["D_C"] * scale, "--", 1.1, 0.85)
+
+    def update(env) -> None:
+        robot = env.robot
+        pos = transform.to_robotarium(robot.pos[None, :])[0]
+        ds.set_center((float(pos[0]), float(pos[1])))
+        ds.set_radius(max(float(robot.D_S) * scale, 1e-6))
+        dc.set_center((float(pos[0]), float(pos[1])))
+        dc.set_radius(max(float(robot.D_C) * scale, 1e-6))
+
+        for i, agent in enumerate(env.scene.agents):
+            profile = profiles[i]
+            p = transform.to_robotarium(agent.pos[None, :])[0]
+            centre = (float(p[0]), float(p[1]))
+            theta = float(np.degrees(agent.theta))
+
+            fov = fovs[i]
+            fov.set_center(centre)
+            fov.set_radius(max(float(profile.fov_range) * scale, 1e-6))
+            fov.set_theta1(theta - float(np.degrees(profile.fov_half_angle)))
+            fov.set_theta2(theta + float(np.degrees(profile.fov_half_angle)))
+
+            blind = blinds[i]
+            blind.set_center(centre)
+            blind.set_radius(max(float(profile.blind_range) * scale, 1e-6))
+            blind.set_theta1(theta + 180.0 - float(np.degrees(profile.blind_half_angle)))
+            blind.set_theta2(theta + 180.0 + float(np.degrees(profile.blind_half_angle)))
+
+            for patch, sector in zip(occluders[i], profile.occluders):
+                patch.set_center(centre)
+                patch.set_radius(max(float(sector.r_max) * scale, 1e-6))
+                patch.set_width(max(float(sector.r_max - sector.r_min) * scale, 1e-6))
+                mid = theta + float(np.degrees(sector.center_angle))
+                half = float(np.degrees(sector.half_angle))
+                patch.set_theta1(mid - half)
+                patch.set_theta2(mid + half)
+
+    return update
+
+
+def draw_floor_overlay(ax, transform, scene):
+    """Static worksite plus live sensing geometry; returns the updater."""
+    draw_site_overlay(ax, transform, scene)
+    return draw_sensing_overlay(ax, transform, scene)

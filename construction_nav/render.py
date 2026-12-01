@@ -213,9 +213,43 @@ def body_scale(scene: Scene) -> float:
     return scene.arena_size / C.ARENA_REF
 
 
-def draw_agent(ax, agent: Agent, scale: float = 1.0) -> None:
+def draw_keepout(
+    ax,
+    pos,
+    d_s: float,
+    d_c: float,
+    *,
+    color: str,
+    alpha: float = 0.75,
+    lw_s: float = 1.2,
+    lw_c: float = 1.0,
+    zorder: float = 5.0,
+    labels: tuple[str | None, str | None] = (None, None),
+) -> None:
+    """Draw the doubled keep-out geometry: solid ``D_S``, dashed ``D_C``."""
+    ax.add_patch(
+        Circle(
+            pos, d_c, fill=False, edgecolor=color, linestyle="--",
+            linewidth=lw_c, alpha=alpha, zorder=zorder, label=labels[1],
+        )
+    )
+    ax.add_patch(
+        Circle(
+            pos, d_s, fill=False, edgecolor=color, linestyle="-",
+            linewidth=lw_s, alpha=alpha, zorder=zorder, label=labels[0],
+        )
+    )
+
+
+def draw_agent(ax, agent: Agent, scale: float = 1.0, show_keepout: bool = False) -> None:
     color = STYLE[agent.kind]["color"]
     alpha = STYLE["working_alpha"] if agent.state == "working" else STYLE["moving_alpha"]
+
+    if show_keepout:
+        draw_keepout(
+            ax, agent.pos, agent.D_S, agent.D_C,
+            color=color, alpha=0.45, lw_s=0.9, lw_c=0.8, zorder=3,
+        )
 
     if agent.kind == "human":
         marker = Circle(
@@ -274,9 +308,17 @@ def draw_robot_route(ax, scene: Scene) -> None:
     )
 
 
-def draw_robot_body(ax, scene: Scene) -> None:
+def draw_robot_body(ax, scene: Scene, show_keepout: bool = True) -> None:
     """The robot itself: a green circle the same size as a human."""
     scale = body_scale(scene)
+    if show_keepout:
+        radii = scene.resolved_layout.robot_radii
+        draw_keepout(
+            ax, scene.robot_pos, radii["D_S"], radii["D_C"],
+            color=STYLE["robot_color"], alpha=0.9, lw_s=1.6, lw_c=1.2,
+            zorder=8,
+            labels=("robot $D_S$", "robot $D_C$"),
+        )
     body = Circle(
         scene.robot_pos,
         STYLE["human"]["size"] * scale,
@@ -296,13 +338,13 @@ def draw_robot_body(ax, scene: Scene) -> None:
     )
 
 
-def draw_robot_goal(ax, scene: Scene) -> None:
+def draw_robot_goal(ax, scene: Scene, show_keepout: bool = True) -> None:
     """Route, goal and robot body, for a static scene figure."""
     draw_robot_route(ax, scene)
-    draw_robot_body(ax, scene)
+    draw_robot_body(ax, scene, show_keepout=show_keepout)
 
 
-def _legend_handles(show_cones: bool) -> list:
+def _legend_handles(show_cones: bool, show_keepout: bool = True) -> list:
     handles = [
         Line2D([], [], marker="s", linestyle="none", markersize=8,
                markerfacecolor=STYLE["human"]["color"], markeredgecolor="black",
@@ -335,6 +377,13 @@ def _legend_handles(show_cones: bool) -> list:
                label="goal"),
         Line2D([], [], color=STYLE["goal_color"], linestyle=(0, (5, 5)), label="robot route"),
     ]
+    if show_keepout:
+        handles += [
+            Line2D([], [], color="#555555", linestyle="-", linewidth=1.2,
+                   label=r"$D_S$ collision radius"),
+            Line2D([], [], color="#555555", linestyle="--", linewidth=1.0,
+                   label=r"$D_C$ safety radius"),
+        ]
     if show_cones:
         handles += [
             Patch(facecolor=STYLE["fov_color"], alpha=0.3, edgecolor="none", label="field of view"),
@@ -386,6 +435,7 @@ def render_scene(
     scene: Scene,
     out_dir: str | os.PathLike = "figures",
     show_cones: bool = True,
+    show_keepout: bool = True,
     dpi: int = 300,
 ) -> list[Path]:
     """Render the scene to PNG + PDF and return the written paths."""
@@ -414,8 +464,8 @@ def render_scene(
     draw_workstations(ax, scene)
     scale = body_scale(scene)
     for agent in scene.agents:
-        draw_agent(ax, agent, scale=scale)
-    draw_robot_goal(ax, scene)
+        draw_agent(ax, agent, scale=scale, show_keepout=show_keepout)
+    draw_robot_goal(ax, scene, show_keepout=show_keepout)
 
     ax.set_xlim(0, arena)
     ax.set_ylim(0, arena)
@@ -433,7 +483,7 @@ def render_scene(
     )
     ax.set_axisbelow(True)
     ax.legend(
-        handles=_legend_handles(show_cones),
+        handles=_legend_handles(show_cones, show_keepout),
         loc="upper left", bbox_to_anchor=(1.01, 1.0), frameon=True, fontsize=8.5,
     )
 

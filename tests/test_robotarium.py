@@ -93,6 +93,9 @@ def test_robotarium_trial_smoke():
         barrier_mode="all",
     )
     assert result.steps > 1
+    assert result.dt > 0.0
+    # ``steps`` counts the initial pose as well as the control steps.
+    assert result.loop_steps == result.steps - 1
     assert result.site_trajectories.shape[0] == len(scene.agents) + 1
     # The Robotarium's own pose validation must never fire (all robots stay put
     # inside the arena when the barrier certificate is enabled for everyone).

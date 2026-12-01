@@ -21,16 +21,18 @@ from construction_nav.entities import Agent, Highway, Node, Robot, Scene
 from construction_nav.map import RoadMap
 from construction_nav.orca import combined_radius, orca_halfplane
 from construction_nav.orca import solve as orca_solve
-from construction_nav.metrics import agent_overlap_terms
+from construction_nav.metrics import agent_overlap_terms, safety_deficit
 from construction_nav.perception import (
+    BLIND,
+    SEEN,
     PerceptionProfile,
     default_profile,
     in_blindspot as profile_in_blindspot,
     in_fov as profile_in_fov,
-    in_occluder as profile_in_occluder,
     observation_visibility,
     sample_profile,
     visibility_features,
+    visibility_state,
 )
 from construction_nav.graph import (
     adjacency,
@@ -517,7 +519,14 @@ def _validate_scene(scene: Scene) -> None:
         for other in scene.agents[i + 1:]:
             assert np.linalg.norm(ag.pos - other.pos) > 1e-6, "agents spawned coincident"
             if ag.kind != other.kind:
-                body = ag.D_S + other.D_S
+                # Spawn validity is about *physical bodies*, not keep-out
+                # bubbles: D_S is a widened safety radius, so requiring the sum
+                # of the two D_S values at spawn would reject physically safe
+                # station pairs. The full keep-out buffer remains a generation
+                # preference, and ORCA resolves any initial overlap in-route.
+                body = (
+                    C.BODY_RADIUS_REF[ag.kind] + C.BODY_RADIUS_REF[other.kind]
+                ) * layout.k
                 # On the Robotarium miniature site every radius is floored at
                 # the physical robot diameter, so the agents are large relative
                 # to the scaled site. Keep them physically separated, but do not
@@ -528,7 +537,7 @@ def _validate_scene(scene: Scene) -> None:
                 )
                 minimum = (
                     0.75 * body if floored
-                    else max(body + 0.02 * layout.arena, 0.15 * layout.spawn_clearance)
+                    else max(body * 1.15, 0.15 * layout.spawn_clearance)
                 )
                 assert np.linalg.norm(ag.pos - other.pos) >= minimum, (
                     "human and vehicle agents start too close"
@@ -584,6 +593,9 @@ class Observation:
     robot_theta: float
     robot_history: np.ndarray             # (T, 2)
     arena: float = C.ARENA_SIZE           # site side length, metres (for scaling)
+    #: Spacing of the history frames, seconds. Learned predictors are trained at
+    #: ``C.DT``; a mismatched cadence silently mis-scales velocities.
+    dt: float = C.DT
     road_map: RoadMap | None = None       # explicit road/off-road geometry
     #: Visibility of the robot in each agent's frame, ``(M, VIS_FEATURES)``.
     visibility: np.ndarray | None = None
@@ -605,12 +617,14 @@ class StepInfo:
     collision: bool                       # any h_S < 0 this step
     froze: bool                           # robot commanded ~zero while not done
     offroad_integral: float = 0.0         # accumulated road-margin deficit (m*s)
-    offroad_time: float = 0.0             # seconds spent off-road
+    offroad_time: float = 0.0             # seconds spent truly off the road
+    safety_time: float = 0.0              # smoothed D_C occupancy, seconds
     agent_overlap: bool = False           # any agent-agent body overlap this step
     max_agent_penetration: float = 0.0    # deepest agent-agent overlap so far (m)
     blindspot: bool = False               # robot is in some agent's blind sector
     blindspot_integral: float = 0.0       # accumulated visibility deficit (s)
-
+    blindspot_time: float = 0.0           # gated blind agent-seconds while moving
+    seen_time: float = 0.0                # agent-seconds passing in plain view
 
 @dataclass
 class ConstructionEnv:
@@ -630,6 +644,7 @@ class ConstructionEnv:
     intrusion_integral: float = field(init=False, default=0.0)
     offroad_integral: float = field(init=False, default=0.0)
     offroad_time: float = field(init=False, default=0.0)
+    safety_time: float = field(init=False, default=0.0)
     n_collision_steps: int = field(init=False, default=0)
     # One count per agent per contact episode: incremented only when an agent
     # enters the hard radius, not on every step it stays inside it.
@@ -645,6 +660,7 @@ class ConstructionEnv:
     )
     blindspot_time: float = field(init=False, default=0.0)
     blindspot_integral: float = field(init=False, default=0.0)
+    seen_time: float = field(init=False, default=0.0)
     n_blindspot_entries: int = field(init=False, default=0)
     _blind_mask: set[int] = field(init=False, default_factory=set)
     robot_trajectory: list[np.ndarray] = field(init=False, default_factory=list)
@@ -676,6 +692,7 @@ class ConstructionEnv:
         self.intrusion_integral = 0.0
         self.offroad_integral = 0.0
         self.offroad_time = 0.0
+        self.safety_time = 0.0
         self.n_collision_steps = 0
         self.n_collision_events = 0
         self.n_agent_overlap_steps = 0
@@ -684,6 +701,7 @@ class ConstructionEnv:
         self._agent_overlap_pairs = set()
         self.blindspot_time = 0.0
         self.blindspot_integral = 0.0
+        self.seen_time = 0.0
         self.n_blindspot_entries = 0
         self._blind_mask = set()
         self._contact = np.zeros(len(self.scene.agents), dtype=bool)
@@ -729,6 +747,7 @@ class ConstructionEnv:
             robot_theta=self.robot.theta,
             robot_history=robot_history,
             arena=self.scene.arena_size,
+            dt=self.dt,
             road_map=self.scene.road_map,
             visibility=np.stack(
                 [
@@ -838,20 +857,34 @@ class ConstructionEnv:
         self._agent_overlap_pairs = active
 
         blind_now = set()
+        blind_agents = 0
+        seen_agents = 0
+        safety = 0.0
+        moving = robot_speed > C.ROBOT_MOVE_EPS
         for i, agent in enumerate(self.scene.agents):
             delta = self.robot.pos - agent.pos
             r = float(np.linalg.norm(delta))
             theta = float(np.arctan2(delta[1], delta[0])) - agent.theta
             profile = self._profile(agent)
-            if profile_in_blindspot(profile, r, theta) or profile_in_occluder(
-                profile, r, theta
-            ):
+            safety += float(safety_deficit(r, agent.D_C))
+            state = visibility_state(profile, r, theta)
+            if state == BLIND:
                 blind_now.add(i)
+            # Blind/seen only count while the robot is actually moving through
+            # the agent's interaction zone: a parked robot in a blind sector is
+            # not the hazard this term prices.
+            if moving and r < C.BLIND_INTERACT_FRAC * agent.D_C:
+                if state == BLIND:
+                    blind_agents += 1
+                elif state == SEEN:
+                    seen_agents += 1
         visibility_deficit = sum(
             1.0 - self.visibility(agent, self.robot.pos)
             for agent in self.scene.agents
         )
-        self.blindspot_time += self.dt * float(bool(blind_now))
+        self.safety_time += self.dt * safety
+        self.blindspot_time += self.dt * blind_agents
+        self.seen_time += self.dt * seen_agents
         self.blindspot_integral += self.dt * float(visibility_deficit)
         self.n_blindspot_entries += len(blind_now - self._blind_mask)
         self._blind_mask = blind_now
@@ -865,7 +898,9 @@ class ConstructionEnv:
             on_road_margin = float("inf")
         offroad_excess = max(0.0, road_margin - on_road_margin)
         self.offroad_integral += offroad_excess * self.dt
-        self.offroad_time += self.dt * float(offroad_excess > 0.0)
+        # T_offroad counts genuinely leaving the road, not just eating into the
+        # soft margin; the margin deficit stays as a diagnostic.
+        self.offroad_time += self.dt * float(on_road_margin < 0.0)
 
         reached = self._robot_reached_goal()
         froze = (not reached) and robot_speed < 1e-3
@@ -882,10 +917,13 @@ class ConstructionEnv:
             froze=froze,
             offroad_integral=self.offroad_integral,
             offroad_time=self.offroad_time,
+            safety_time=self.safety_time,
             agent_overlap=bool(self._agent_overlap_pairs),
             max_agent_penetration=self.max_agent_penetration,
             blindspot=bool(self._blind_mask),
             blindspot_integral=self.blindspot_integral,
+            blindspot_time=self.blindspot_time,
+            seen_time=self.seen_time,
         )
 
     # -- external-state sync (Robotarium bridge) --------------------------

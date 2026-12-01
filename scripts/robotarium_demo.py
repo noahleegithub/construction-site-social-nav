@@ -29,10 +29,10 @@ def main() -> None:
     parser.add_argument("--agents", type=int, default=5)
     parser.add_argument("--case", default=None, help="run a single demo case by name")
     parser.add_argument("--barrier", choices=["all", "robot", "none"], default="all")
-    parser.add_argument("--max-steps", type=int, default=4000)
+    parser.add_argument("--max-steps", type=int, default=6000)
     parser.add_argument(
         "--animate-steps", type=int, default=600,
-        help="frames in the demo GIF (the encounter occurs early)",
+        help="max GIF frames; the whole trial is always covered, long runs are decimated",
     )
     parser.add_argument("--no-animate", action="store_true")
     parser.add_argument("--json", type=Path, default=None)
