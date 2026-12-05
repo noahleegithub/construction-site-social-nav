@@ -36,3 +36,11 @@ figures/midterm/
 
 # Generated CMOT annotation pages (embed the source frames)
 annotations/
+
+# Large source recordings (the page ships a compressed 8x clip in docs/static/videos)
+figures/robotarium_oracle.mp4
+figures/robotarium_trajectron.mp4
+figures/robotarium_diffusion.mp4
+
+# Course deliverable deck, kept out of history; use `git add -f` to track it
+construction_site_presentation.pptx
