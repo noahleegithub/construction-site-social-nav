@@ -223,9 +223,9 @@
               </h2>
             </div>
             <div class="item">
-              <img src="static/images/pipeline.png" alt="Pipeline diagram showing agent histories, an ego-centric road map patch and per-agent visibility features feeding one shared encoder, with diffusion and Trajectron++ heads." loading="lazy">
+              <img src="static/images/pipeline_joint.png" alt="Four-stage pipeline. Scene inputs (agent histories, an ego-centric road patch, and visibility features) feed a shared Transformer mixer, which feeds a conditional diffusion head with K = 6 joint rollouts and a reduced Trajectron++ head with K = 20 modes; both drive a receding-horizon MPC." loading="lazy">
               <h2 class="subtitle has-text-centered">
-                One shared conditioning stack: agent histories, the ego-centric road / off-road patch and per-agent visibility (including blind sectors) are encoded once, then a diffusion head or a 20-mode Trajectron++ head produces joint futures for every agent and the robot.
+                The stack in four stages. Stage 1 collects the histories of <code>N = M + 1</code> entities with kind and state, an ego-centric road / off-road patch, and each agent's visibility features. Stage 2 encodes them once in a shared Transformer mixer. Stage 3 reads that context two ways: conditional diffusion returns <code>K = 6</code> joint rollouts through 10-step DDIM from a constant-velocity prior, with the robot row inpainted and projected out of every agent's <code>D_S</code> disc inside reverse diffusion; the reduced Trajectron++ decodes <code>K = 20</code> modes per entity from the same context in a single pass and weights them with its prior head. Stage 4 runs the receding-horizon MPC over route-following maneuvers, scores them on the time-budget cost, and filters the chosen command through a reactive clearance guard.
               </h2>
             </div>
             <div class="item">
@@ -321,6 +321,74 @@
         <p>Sites are generated reproducibly from seeds as graphs: neutral junctions joined by walkable corridors from a Euclidean spanning tree with loop edges, with degree-1 workstation leaves along a peripheral ring. Narrow 3 m corridors serve humans, 9 m corridors accommodate vehicles, and mesh corridors are shared. Non-robot agents (5 to 19) cycle working to moving to working between two stations. Each agent samples its own cruise speed and acceleration limit: humans draw 0.9–1.9 m/s and 0.5–2.0 m/s², vehicles 0.6–1.4 m/s and 0.3–0.9 m/s², and a smooth Ornstein–Uhlenbeck pace factor varies speed while moving. Humans are unicycles (120°/s turn limit) with collision radius <code>D_S = 0.8 m</code>, safety radius <code>D_C = 2.4 m</code>, a 60° half-angle field of view, and a rear blindspot cone. Vehicles follow bicycle kinematics (30° steering, <code>D_S = 3.0 m</code>, <code>D_C = 6.0 m</code> at the 60 m reference scale). The keep-out radii are doubled relative to body scale and are drawn on the scene, trial and animation figures as solid <code>D_S</code> and dashed <code>D_C</code> rings.</p>
 <p>Pure-pursuit waypoints project into ORCA, encoding site reciprocity: vehicles take 20% of recovery, humans 80%, like kinds split evenly, stationary neighbours absorb none, and the robot takes the human share scaled by that human's visibility and attentiveness. Three engineering adaptations keep ORCA stable for nonholonomic bodies at a 0.5 s timestep: a two-phase update snapshotting all poses before commanding velocities, reachable-velocity scaling that scales down velocities steering cannot realise within a step, and a 0.35 m coarse-step margin keeping combined radii above one step of human travel.</p>
 <p>Each agent also receives a direction-dependent visibility profile at spawn. Humans may carry a load (wider blind sector, 3.4 m occluded cutoff), vehicles use an 80° blind sector, and attentiveness is sampled per agent. Vehicles get a range-limited bonnet occluder (25–35° wide, 2.6–3.2 m ahead) and carrying humans get an offset load occluder (20–40° wide, 2.2–3.0 m ahead). The continuous field <code>V(r, θ) = attentiveness · A(θ) · H(r − r_blind(θ)) · T(r) · Π_s [1 − depth_s · S_s(r, θ)]</code> drives both yielding and the learned predictors' analytic features; occluders compose multiplicatively. The radial distribution function <code>g_sensor = V · g_agent / r</code> is plotted in <code>rdf_visibility.png</code>; the predictor receives the sampled oracle profile for this first pass.</p>
+
+        <div class="columns is-centered">
+          <div class="column is-full">
+            <img src="static/images/visibility_sectors.png" alt="Three panels of visibility state against relative angle and range: an unloaded worker, a worker carrying a load, and a site vehicle. Green marks the forward field of view, red the rear blind sector and the front occluder, and grey the peripheral region." loading="lazy">
+            <h2 class="subtitle has-text-centered">
+              Visibility state at the 60 m reference scale, from <code>perception.py</code> with <code>Layout.for_arena(60.0)</code> and the deterministic <code>default_profile</code>. An unloaded worker sees to 4.5 m within 60&deg; of the heading and is blind within 40&deg; of straight back (3.6 m). A worker carrying a load sees to 4.0 m within 52.5&deg;, is blind within 60&deg; of straight back (4.4 m), and carries an occluder 30&deg; either side of the heading from 0.25 to 2.4 m ahead. A vehicle sees to 7.5 m within 60&deg;, is blind within 80&deg; of straight back (5.0 m), and has a bonnet occluder 30&deg; either side from 1.0 to 2.4 m ahead. Trials draw these parameters from <code>sample_profile</code>, so each panel is one reference profile, not a sample.
+            </h2>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Related work -->
+    <section class="section">
+      <div class="container is-max-desktop content">
+        <h2 class="title is-3">Related work</h2>
+        <p>Reciprocal collision avoidance computes a collision-free velocity for each agent from half-planes built against its neighbors, splitting the recovery between the pair (van den Berg et al., 2011). ORCA needs only current positions and velocities. It carries no forecast, no model of an agent beyond a disc of a given radius, and no map term. The same solver is cheap and is implemented on many mobile-robot platforms, which is why it is the policy every worker and vehicle already runs in this environment and the baseline the robot is measured against. What it cannot express is the asymmetry that defines a site: an agent that does not yield to the robot, a blind sector that hides the robot from an agent until it is already close, or a corridor boundary the robot should not cross.</p>
+        <p>Learned prediction supplies what ORCA lacks. Trajectron++ conditions a recurrent encoder on heterogeneous node types, an agent-centric map and a discrete latent over interaction modes, so it is type-aware, map-aware and multimodal (Salzmann et al., 2020, ECCV). MotionDiffuser denoises the futures of all agents in one joint sample and supports guided or constrained sampling at inference time (Jiang et al., 2023, CVPR). Both are evaluated open loop on road-traffic datasets, and neither has a term for what an operator can see. This project keeps the joint diffusion formulation and adds the two terms a worksite needs: a blind/seen cost that prices how visible the robot is to each agent, and an off-road corridor cost. It also encodes the worksite asymmetry in the crowd's own policy, where a vehicle takes 20% of the recovery against a worker but is excluded from the robot's constraint set entirely, and reports closed-loop transfer of the same stack to Robotarium hardware.</p>
+
+        <div class="table-container">
+          <table class="table is-fullwidth is-size-7">
+            <thead>
+              <tr>
+                <th>Method</th>
+                <th>Heterogeneous dynamics</th>
+                <th>Multimodal prediction</th>
+                <th>Map / constraint awareness</th>
+                <th>Operator blindspots</th>
+                <th>Physical robot transfer</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>ORCA (van den Berg et al., 2011)</td>
+                <td>No (disc agents, speed cap)</td>
+                <td>No</td>
+                <td>No</td>
+                <td>No</td>
+                <td>Yes (many platforms)</td>
+              </tr>
+              <tr>
+                <td>Trajectron++ (Salzmann et al., 2020)</td>
+                <td>Yes (node types)</td>
+                <td>Yes (CVAE latent, <em>K</em> modes)</td>
+                <td>Yes (agent-centric map)</td>
+                <td>No</td>
+                <td>No (dataset benchmarks)</td>
+              </tr>
+              <tr>
+                <td>MotionDiffuser (Jiang et al., 2023)</td>
+                <td>No (one model for all agents)</td>
+                <td>Yes (joint, guided sampling)</td>
+                <td>Yes (scene and map context)</td>
+                <td>No</td>
+                <td>No (open-loop benchmarks)</td>
+              </tr>
+              <tr>
+                <td>This work</td>
+                <td>Yes (unicycle, bicycle, stationary peers)</td>
+                <td>Yes (diffusion <code>K = 6</code>, Trajectron++ <code>K = 20</code>)</td>
+                <td>Yes (road patch and off-road cost)</td>
+                <td>Yes (blind/seen cost)</td>
+                <td>Yes (Robotarium, three runs)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="is-size-7 has-text-grey">Capability marks describe the method as published. <em>Yes</em> means the capability is part of the method, not of the experiment reported here; the last row describes what this repository implements and reports.</p>
       </div>
     </section>
 
@@ -328,7 +396,7 @@
     <section class="section">
       <div class="container is-max-desktop content">
         <h2 class="title is-3">Method</h2>
-        <p>All predictors share a scale-free representation where entity positions are normalised by arena size, consuming shared observations over <code>N = M + 1</code> entities to output joint forecasts over horizon <em>H</em>. Three predictors implement this interface: constant velocity; a reduced Trajectron++-style baseline using a discrete latent with a bivariate-Gaussian decoder and 20 modes, trained on its deployed prior mixture by exact marginal likelihood; and a compact MotionDiffuser-style diffusion model combining a GRU history encoder with a self-attention transformer block across entity tokens. Both learned predictors also encode an ego-centric local road/off-road patch, so the forecast can condition on the corridor geometry rather than histories alone. On a CPU budget, the diffusion model uses <code>x0</code>-prediction rather than noise prediction, a cosine noise schedule ensuring terminal noise purity, and residual diffusion over a constant-velocity prior; the residual and Trajectron displacements are standardised to unit variance. Training uses a warm-up + cosine schedule and early stopping.</p>
+        <p>All predictors share a scale-free representation where entity positions are normalized by arena size, consuming shared observations over <code>N = M + 1</code> entities and returning forecasts over horizon <em>H</em>. Three predictors implement this interface: constant velocity; a reduced Trajectron++ using a discrete latent, a bivariate-Gaussian decoder and 20 modes, trained on its deployed prior mixture by exact marginal likelihood; and a compact MotionDiffuser-style diffusion model combining a GRU history encoder with a self-attention transformer block across entity tokens. Both learned predictors encode an ego-centric local road/off-road patch, so the forecast conditions on corridor geometry rather than on histories alone. The two learned models differ in what one sample is. The diffusion model denoises a single joint tensor over all <code>N</code> entities, so a draw is one consistent future for the robot and its neighbors; the reduced Trajectron++ shares the same encoded context across entities but decodes each entity's 20 modes independently and weights them with its own prior head, so its output is a set of per-entity marginals rather than a joint draw. That difference decides which model can carry the safety mechanism: with a joint draw the robot row can be pinned by inpainting and projected out of every agent's <code>D_S</code> disc at every horizon step inside reverse diffusion, and the remaining rows then respond to that plan, whereas per-entity marginals give nothing to pin and the robot's intended future never enters the neighbors' decode. On a CPU budget the diffusion model uses <code>x0</code>-prediction rather than noise prediction, a cosine noise schedule ensuring terminal noise purity, and residual diffusion over a constant-velocity prior, with <code>K = 6</code> samples and 10 DDIM steps; the residual and Trajectron displacements are standardized to unit variance. Training uses a warm-up + cosine schedule and early stopping.</p>
 <p>The planner executes four stages: forecasting, generating route-following unicycle manoeuvres (plus turn-in-place and wide-arc escape candidates when an agent is already inside the collision radius), scoring candidates against predicted modes with a time-budget cost — progress in seconds, smoothed safety-bubble occupancy, freeze time, true off-road time, and a signed blind/seen time — with a mode-mass-gated hard barrier check, and filtering commands through a reactive clearance guard against current state. Every penalty is a duration in seconds, so each <code>λ</code> is a price in seconds of delay per second of the condition. In safety diffusion mode, the robot trajectory is pinned via inpainting and projected onto the hard-constraint safe set during reverse diffusion, establishing safety directly within plan generation. An oracle ablation replaces predictions with ground-truth futures to establish an upper performance bound.</p>
 
         <div class="columns is-multiline">
@@ -510,6 +578,8 @@
           <p><strong>Fixed-radius + perfect:</strong> reacts to ground-truth futures with a fixed clearance radius.</p>
           <p><strong>MPC + perfect:</strong> optimises route progress and clearance with ground-truth futures.</p>
         </div>
+
+        <p><strong>Reading the ranking.</strong> ORCA and ORCA with constant-velocity forecasting hold the two lowest costs among the baselines (<code>J</code> 92.78 and 94.05) and, outside the fixed-radius row, the lowest contact counts (3 and 2 events, each lasting a single 0.5 s step). Three properties of the benchmark explain this, and none of them is evidence that reciprocal avoidance plans better. First, the crowd is ORCA: the baseline shares the agents' solver, their responsibility split and their 0.35 m step margin (<code>ORCA_RESPONSIBILITY</code> and <code>ORCA_SAFETY_MARGIN_REF</code> in <code>config.py</code>), so the robot issues the commands its neighbors' model already expects, while every other row asks the crowd to absorb a policy it was not written against. Second, ORCA searches velocity space continuously once per step, whereas the MPC rows choose from a discrete menu of four speed scales by three heading offsets (<code>planner/joint.py</code>), so a detour or a slowdown has to be spelled as one of twelve route-following maneuvers. Prediction error does not account for the gap: MPC with perfect forecasts scores 107.94 against 105.18 for joint diffusion with safety sampling, so the action set costs more than the difference between a perfect and a learned forecast. Third, ORCA has no map term and no blind-sector term, so nothing in its objective prices visibility. Its blind time is in fact higher than either diffusion row (4.67 s against 2.88 s with safety sampling) and it still scores lower, because the column that separates the rows is travel (85.5 s against 95.2 s). ORCA wins on the two axes it does not model because it never spends travel time buying them. The point estimates order the rows, but the bootstrap intervals overlap (ORCA 89.72 to 95.93 against 95.90 to 116.69 for diffusion with safety), so this is a ranking of point estimates on one benchmark, not a separated margin.</p>
       </div>
     </section>
 
@@ -535,16 +605,16 @@
               <tr>
                 <td>Constant velocity</td>
                 <td>0.06</td>
-                <td>0.19</td>
-                <td>1.13</td>
-                <td>2.66</td>
+                <td>0.18</td>
+                <td>1.11</td>
+                <td>2.63</td>
               </tr>
               <tr>
                 <td>Trajectron++ (reduced)</td>
-                <td>0.19</td>
-                <td>0.40</td>
-                <td>1.27</td>
-                <td>2.46</td>
+                <td>0.17</td>
+                <td>0.36</td>
+                <td>1.11</td>
+                <td>2.13</td>
               </tr>
               <tr>
                 <td>Diffusion (K=6)</td>
@@ -631,6 +701,23 @@
               <h2 class="subtitle has-text-centered">
                 Trajectron++ (<code>K=20</code>): <code>J</code> 353.7, travel 164.0 s, 2 site contacts.
                 Robotarium: reached both goals, 0 proximity / 0 boundary / 0 actuator violations.
+              </h2>
+            </div>
+          </div>
+
+          <h3 class="title is-5 has-text-centered" style="margin-top:1.5rem">
+            Same scene on hardware (seed 15)
+          </h3>
+          <div class="columns is-centered">
+            <div class="column is-full">
+              <video controls muted loop playsinline preload="metadata" style="width:100%"
+                     poster="static/images/robotarium_compare_poster.jpg"
+                     aria-label="Side-by-side Robotarium footage from an overhead camera: Trajectron++ on the left and diffusion with safety sampling on the right, each driving a miniature robot between two goals at eight times real time.">
+                <source src="static/videos/robotarium_hardware_compare.mp4" type="video/mp4">
+                Your browser does not support the video tag.
+              </video>
+              <h2 class="subtitle has-text-centered">
+                Trajectron++ (left) and diffusion with safety sampling (right) on the Robotarium, seed 15, at 8&times; speed. Both panels begin at the first synced control step, so initialization is trimmed. Platform clocks run 116.6 s for diffusion and 125.2 s for Trajectron++, so a 15 s clip at this rate covers about 120 s and the last 5.6 s of the Trajectron++ panel fall outside it. Both runs reach both goals with zero <code>robots_too_close</code>, zero out-of-boundary and zero actuator-limit violations.
               </h2>
             </div>
           </div>
